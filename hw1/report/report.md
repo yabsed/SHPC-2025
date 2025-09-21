@@ -101,7 +101,7 @@ extern double sqrt (double __x) __attribute__ ((__nothrow__ , __leaf__)); extern
 
 #### (b)
 
-- `sqrt.o`의 포맷은 **ELF(Executable and Linkable Format)**이다. 
+- `sqrt.o`의 포맷은 ELF(Executable and Linkable Format)이다. 
     - 컴퓨터가 이해할 수 있는 binary 정보
     - 링킹에 필요한 메타데이터
 
