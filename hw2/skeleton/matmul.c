@@ -141,17 +141,85 @@ static void *matmul_kernel(void *arg) {
     return NULL;
 }
 
-void transpose_B_optimized(float *B_t, const float *B, int N, int K) {
-    const int TILE_SIZE = 64;
-    for (int k = 0; k < K; k += TILE_SIZE) {
-        for (int j = 0; j < N; j += TILE_SIZE) {
-            const int k_end = k + TILE_SIZE > K ? K : k + TILE_SIZE;
-            const int j_end = j + TILE_SIZE > N ? N : j + TILE_SIZE;
-            for (int ki = k; ki < k_end; ++ki) {
-                for (int ji = j; ji < j_end; ++ji) {
-                    B_t[ji * K + ki] = B[ki * N + ji];
-                }
-            }
+
+static inline void transpose_8x8_avx(float *B_t, const float *B, int N, int K) {
+  
+    // 8개의 행을 8개의 YMM 레지스터로 로드
+    __m256 row0 = _mm256_loadu_ps(&B[0 * N]);
+    __m256 row1 = _mm256_loadu_ps(&B[1 * N]);
+    __m256 row2 = _mm256_loadu_ps(&B[2 * N]);
+    __m256 row3 = _mm256_loadu_ps(&B[3 * N]);
+    __m256 row4 = _mm256_loadu_ps(&B[4 * N]);
+    __m256 row5 = _mm256_loadu_ps(&B[5 * N]);
+    __m256 row6 = _mm256_loadu_ps(&B[6 * N]);
+    __m256 row7 = _mm256_loadu_ps(&B[7 * N]);
+
+    __m256 __t0, __t1, __t2, __t3, __t4, __t5, __t6, __t7;
+    __m256 __tt0, __tt1, __tt2, __tt3, __tt4, __tt5, __tt6, __tt7;
+
+    // Level 1: 2x2 블록 단위 전치 (unpack)
+    __t0 = _mm256_unpacklo_ps(row0, row1);
+    __t1 = _mm256_unpackhi_ps(row0, row1);
+    __t2 = _mm256_unpacklo_ps(row2, row3);
+    __t3 = _mm256_unpackhi_ps(row2, row3);
+    __t4 = _mm256_unpacklo_ps(row4, row5);
+    __t5 = _mm256_unpackhi_ps(row4, row5);
+    __t6 = _mm256_unpacklo_ps(row6, row7);
+    __t7 = _mm256_unpackhi_ps(row6, row7);
+
+    // Level 2: 4x4 블록 단위 전치 (shuffle)
+    __tt0 = _mm256_shuffle_ps(__t0,__t2,_MM_SHUFFLE(1,0,1,0));
+    __tt1 = _mm256_shuffle_ps(__t0,__t2,_MM_SHUFFLE(3,2,3,2));
+    __tt2 = _mm256_shuffle_ps(__t1,__t3,_MM_SHUFFLE(1,0,1,0));
+    __tt3 = _mm256_shuffle_ps(__t1,__t3,_MM_SHUFFLE(3,2,3,2));
+    __tt4 = _mm256_shuffle_ps(__t4,__t6,_MM_SHUFFLE(1,0,1,0));
+    __tt5 = _mm256_shuffle_ps(__t4,__t6,_MM_SHUFFLE(3,2,3,2));
+    __tt6 = _mm256_shuffle_ps(__t5,__t7,_MM_SHUFFLE(1,0,1,0));
+    __tt7 = _mm256_shuffle_ps(__t5,__t7,_MM_SHUFFLE(3,2,3,2));
+
+    // Level 3: 8x8 블록 단위 전치 (permute)
+    row0 = _mm256_permute2f128_ps(__tt0, __tt4, 0x20);
+    row1 = _mm256_permute2f128_ps(__tt1, __tt5, 0x20);
+    row2 = _mm256_permute2f128_ps(__tt2, __tt6, 0x20);
+    row3 = _mm256_permute2f128_ps(__tt3, __tt7, 0x20);
+    row4 = _mm256_permute2f128_ps(__tt0, __tt4, 0x31);
+    row5 = _mm256_permute2f128_ps(__tt1, __tt5, 0x31);
+    row6 = _mm256_permute2f128_ps(__tt2, __tt6, 0x31);
+    row7 = _mm256_permute2f128_ps(__tt3, __tt7, 0x31);
+
+    // 전치된 8개의 레지스터(이제 열 데이터)를 B_t에 순차적으로 저장
+    _mm256_storeu_ps(&B_t[0 * K], row0);
+    _mm256_storeu_ps(&B_t[1 * K], row1);
+    _mm256_storeu_ps(&B_t[2 * K], row2);
+    _mm256_storeu_ps(&B_t[3 * K], row3);
+    _mm256_storeu_ps(&B_t[4 * K], row4);
+    _mm256_storeu_ps(&B_t[5 * K], row5);
+    _mm256_storeu_ps(&B_t[6 * K], row6);
+    _mm256_storeu_ps(&B_t[7 * K], row7);
+}
+
+void transpose_B_avx(float *B_t, const float *B, int N, int K) {
+
+    // 8x8 블록으로 나누어 떨어지는 주 영역을 AVX로 처리
+    for (int k = 0; k < K - (K % 8); k += 8) {
+        for (int j = 0; j < N - (N % 8); j += 8) {
+            transpose_8x8_avx(&B_t[j * K + k], &B[k * N + j], N, K);
+        }
+    }
+    
+    // 나머지 부분(Fringe)은 원래의 스칼라 방식으로 처리
+    // 1. 오른쪽 나머지 열 처리
+    for (int k = 0; k < K; ++k) {
+        for (int j = N - (N % 8); j < N; ++j) {
+            B_t[j * K + k] = B[k * N + j];
+        }
+    }
+
+    // 2. 아래쪽 나머지 행 처리
+    for (int k = K - (K % 8); k < K; ++k) {
+        // 오른쪽 나머지 열과 겹치지 않도록 N의 처리된 부분까지만 루프
+        for (int j = 0; j < N - (N % 8); ++j) {
+            B_t[j * K + k] = B[k * N + j];
         }
     }
 }
@@ -165,7 +233,7 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K,
         fprintf(stderr, "Failed to allocate memory for transposed matrix\n");
         exit(EXIT_FAILURE);
     }
-    transpose_B_optimized(B_t, B, N, K);
+    transpose_B_avx(B_t, B, N, K);
 
     if (num_threads > 256) {
         fprintf(stderr, "num_threads must be <= 256\n");
