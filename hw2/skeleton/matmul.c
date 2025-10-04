@@ -141,6 +141,21 @@ static void *matmul_kernel(void *arg) {
     return NULL;
 }
 
+void transpose_B_optimized(float *B_t, const float *B, int N, int K) {
+    const int TILE_SIZE = 64;
+    for (int k = 0; k < K; k += TILE_SIZE) {
+        for (int j = 0; j < N; j += TILE_SIZE) {
+            const int k_end = k + TILE_SIZE > K ? K : k + TILE_SIZE;
+            const int j_end = j + TILE_SIZE > N ? N : j + TILE_SIZE;
+            for (int ki = k; ki < k_end; ++ki) {
+                for (int ji = j; ji < j_end; ++ji) {
+                    B_t[ji * K + ki] = B[ki * N + ji];
+                }
+            }
+        }
+    }
+}
+
 void matmul(const float *A, const float *B, float *C, int M, int N, int K,
             int num_threads) {
 
@@ -150,11 +165,7 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K,
         fprintf(stderr, "Failed to allocate memory for transposed matrix\n");
         exit(EXIT_FAILURE);
     }
-    for (int k = 0; k < K; ++k) {
-        for (int j = 0; j < N; ++j) {
-            B_t[j * K + k] = B[k * N + j];
-        }
-    }
+    transpose_B_optimized(B_t, B, N, K);
 
     if (num_threads > 256) {
         fprintf(stderr, "num_threads must be <= 256\n");
