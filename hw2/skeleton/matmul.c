@@ -1,25 +1,28 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <immintrin.h> 
 
 #define BLOCK_SIZE 32
 
 struct thread_arg {
   const float *A;
-  const float *B;
+  const float *B_t;
   float *C;
   int M;
   int N;
   int K;
   int num_threads;
-  int rank; /* id of this thread */
+  int rank;
 } args[256];
 static pthread_t threads[256];
 
-static void *matmul_kernel(void *arg) {
+
+static void *matmul_kernel_simd(void *arg) {
   struct thread_arg *input = (struct thread_arg *)arg;
   const float *A = (*input).A;
-  const float *B = (*input).B;
+  const float *B_t = (*input).B_t;
   float *C = (*input).C;
   int M = (*input).M;
   int N = (*input).N;
@@ -27,28 +30,40 @@ static void *matmul_kernel(void *arg) {
   int num_threads = (*input).num_threads;
   int rank = (*input).rank;
 
-  /*
-  TODO: FILL IN HERE
-  */
   for (int ii = rank * BLOCK_SIZE; ii < M; ii += num_threads * BLOCK_SIZE) {
-        for (int jj = 0; jj < N; jj += BLOCK_SIZE) {
-            for (int kk = 0; kk < K; kk += BLOCK_SIZE) {
-                
-                // 실제 계산이 일어나는 블록 내부 루프
-                for (int i = ii; i < ii + BLOCK_SIZE && i < M; ++i) {
-                    for (int j = jj; j < jj + BLOCK_SIZE && j < N; ++j) {
-                        // C[i][j] 값을 미리 레지스터에 로드하여 접근 최소화
-                        float sum = (kk == 0) ? 0.0f : C[i * N + j];
-                        for (int k = kk; k < kk + BLOCK_SIZE && k < K; ++k) {
-                            sum += A[i * K + k] * B[j * K + k];
-                        }
-                        C[i * N + j] = sum;
-                    }
-                }
-            }
-        }
-    }
+    for (int jj = 0; jj < N; jj += BLOCK_SIZE) {
+      for (int kk = 0; kk < K; kk += BLOCK_SIZE) {
+        
+        for (int i = ii; i < ii + BLOCK_SIZE && i < M; ++i) {
+          for (int j = jj; j < jj + BLOCK_SIZE && j < N; ++j) {
+            
+            __m256 sum_vec = _mm256_setzero_ps();
+            
+            int k_end = kk + BLOCK_SIZE < K ? kk + BLOCK_SIZE : K;
 
+            int k = kk;
+            for (; k + 7 < k_end; k += 8) {
+              __m256 a_vec = _mm256_loadu_ps(&A[i * K + k]);
+              __m256 b_vec = _mm256_loadu_ps(&B_t[j * K + k]);
+              
+              sum_vec = _mm256_fmadd_ps(a_vec, b_vec, sum_vec);
+            }
+
+            float partial_sum[8];
+            _mm256_storeu_ps(partial_sum, sum_vec);
+            float scalar_sum = partial_sum[0] + partial_sum[1] + partial_sum[2] + partial_sum[3] +
+                               partial_sum[4] + partial_sum[5] + partial_sum[6] + partial_sum[7];
+
+            for (; k < k_end; ++k) {
+              scalar_sum += A[i * K + k] * B_t[j * K + k];
+            }
+
+            C[i * N + j] += scalar_sum;
+          }
+        }
+      }
+    }
+  }
   return NULL;
 }
 
@@ -60,22 +75,31 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K,
     exit(EXIT_FAILURE);
   }
 
-  // ====================== 
-
   float *B_t = (float *)malloc(N * K * sizeof(float));
-
+  if (B_t == NULL) {
+      fprintf(stderr, "Failed to allocate memory for transposed matrix\n");
+      exit(EXIT_FAILURE);
+  }
   for (int k = 0; k < K; ++k) {
     for (int j = 0; j < N; ++j) {
       B_t[j * K + k] = B[k * N + j];
     }
   }
-  // ======================
+  
+  memset(C, 0, (size_t)M * N * sizeof(float));
 
   int err;
   for (int t = 0; t < num_threads; ++t) {
-    args[t].A = A, args[t].B = B_t, args[t].C = C, args[t].M = M, args[t].N = N,
-    args[t].K = K, args[t].num_threads = num_threads, args[t].rank = t;
-    err = pthread_create(&threads[t], NULL, matmul_kernel, (void *)&args[t]);
+    args[t].A = A;
+    args[t].B_t = B_t;
+    args[t].C = C;
+    args[t].M = M;
+    args[t].N = N;
+    args[t].K = K;
+    args[t].num_threads = num_threads;
+    args[t].rank = t;
+    
+    err = pthread_create(&threads[t], NULL, matmul_kernel_simd, (void *)&args[t]);
     if (err) {
       printf("pthread_create(%d) failed with err %d\n", t, err);
       exit(EXIT_FAILURE);
