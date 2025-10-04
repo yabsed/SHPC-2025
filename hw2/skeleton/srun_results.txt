@@ -6,17 +6,17 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 0.901339 sec
-Calculating...(iter=1) 0.936593 sec
-Calculating...(iter=2) 0.980996 sec
-Calculating...(iter=3) 0.948109 sec
-Calculating...(iter=4) 0.877137 sec
-Calculating...(iter=5) 0.893361 sec
-Calculating...(iter=6) 0.808878 sec
-Calculating...(iter=7) 0.812204 sec
-Calculating...(iter=8) 0.828573 sec
-Calculating...(iter=9) 0.926493 sec
+Calculating...(iter=0) 0.626372 sec
+Calculating...(iter=1) 0.630022 sec
+Calculating...(iter=2) 0.618100 sec
+Calculating...(iter=3) 0.622439 sec
+Calculating...(iter=4) 0.618397 sec
+Calculating...(iter=5) 0.631458 sec
+Calculating...(iter=6) 0.611879 sec
+Calculating...(iter=7) 0.622649 sec
+Calculating...(iter=8) 0.632910 sec
+Calculating...(iter=9) 0.628430 sec
 Validating...
 Result: VALID
-Avg. time: 0.891368 sec
-Avg. throughput: 154.188734 GFLOPS
+Avg. time: 0.624266 sec
+Avg. throughput: 220.161009 GFLOPS
