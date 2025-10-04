@@ -30,22 +30,35 @@ static void *matmul_kernel_simd(void *arg) {
   int num_threads = (*input).num_threads;
   int rank = (*input).rank;
 
+
   for (int ii = rank * BLOCK_SIZE; ii < M; ii += num_threads * BLOCK_SIZE) {
     for (int jj = 0; jj < N; jj += BLOCK_SIZE) {
+
+      // Box => [ii, ii+Box), [jj, jj+Box)
+
       for (int kk = 0; kk < K; kk += BLOCK_SIZE) {
-        
+
+        // Inner Product => [kk, kk+Box)
+
         for (int i = ii; i < ii + BLOCK_SIZE && i < M; ++i) {
+
+          // Cache A[i][kk,kk+Box) 
+          const float *a_row = &A[i * K];
+
           for (int j = jj; j < jj + BLOCK_SIZE && j < N; ++j) {
-            
-            __m256 sum_vec = _mm256_setzero_ps();
-            
-            int k_end = kk + BLOCK_SIZE < K ? kk + BLOCK_SIZE : K;
+
+            // Cache B^T[j][kk,kk+Box) 
+            const float *b_column = &B_t[j * K];
 
             int k = kk;
+            int k_end = kk + BLOCK_SIZE < K ? kk + BLOCK_SIZE : K;
+
+            __m256 sum_vec = _mm256_setzero_ps();
+
             for (; k + 7 < k_end; k += 8) {
-              __m256 a_vec = _mm256_loadu_ps(&A[i * K + k]);
-              __m256 b_vec = _mm256_loadu_ps(&B_t[j * K + k]);
-              
+              __m256 a_vec = _mm256_loadu_ps(a_row + k);
+              __m256 b_vec = _mm256_loadu_ps(b_column + k);
+
               sum_vec = _mm256_fmadd_ps(a_vec, b_vec, sum_vec);
             }
 
@@ -55,7 +68,7 @@ static void *matmul_kernel_simd(void *arg) {
                                partial_sum[4] + partial_sum[5] + partial_sum[6] + partial_sum[7];
 
             for (; k < k_end; ++k) {
-              scalar_sum += A[i * K + k] * B_t[j * K + k];
+              scalar_sum += a_row[k] * b_column[k];
             }
 
             C[i * N + j] += scalar_sum;
