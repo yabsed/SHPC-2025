@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#define BLOCK_SIZE 32
+
 struct thread_arg {
   const float *A;
   const float *B;
@@ -28,15 +30,24 @@ static void *matmul_kernel(void *arg) {
   /*
   TODO: FILL IN HERE
   */
-  for (int i = rank; i < M; i += num_threads) {
-    for (int j = 0; j < N; ++j) {
-      float sum = 0.0f;
-      for (int k = 0; k < K; ++k) {
-        sum += A[i * K + k] * B[j * K + k];
-      }
-      C[i * N + j] = sum;
+  for (int ii = rank * BLOCK_SIZE; ii < M; ii += num_threads * BLOCK_SIZE) {
+        for (int jj = 0; jj < N; jj += BLOCK_SIZE) {
+            for (int kk = 0; kk < K; kk += BLOCK_SIZE) {
+                
+                // 실제 계산이 일어나는 블록 내부 루프
+                for (int i = ii; i < ii + BLOCK_SIZE && i < M; ++i) {
+                    for (int j = jj; j < jj + BLOCK_SIZE && j < N; ++j) {
+                        // C[i][j] 값을 미리 레지스터에 로드하여 접근 최소화
+                        float sum = (kk == 0) ? 0.0f : C[i * N + j];
+                        for (int k = kk; k < kk + BLOCK_SIZE && k < K; ++k) {
+                            sum += A[i * K + k] * B[j * K + k];
+                        }
+                        C[i * N + j] = sum;
+                    }
+                }
+            }
+        }
     }
-  }
 
   return NULL;
 }
