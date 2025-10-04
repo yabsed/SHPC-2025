@@ -1,0 +1,239 @@
+==================================================
+                 행렬 곱셈 성능 측정 결과
+==================================================
+실행 시간: Sun 05 Oct 2025 05:19:56 AM KST
+
+--------------------------------------------------
+결과 (스레드 개수 = 1)
+--------------------------------------------------
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 1
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 4.169769 sec
+Calculating...(iter=1) 4.205729 sec
+Calculating...(iter=2) 4.131485 sec
+Calculating...(iter=3) 4.126560 sec
+Calculating...(iter=4) 4.127683 sec
+Calculating...(iter=5) 4.123966 sec
+Calculating...(iter=6) 4.123995 sec
+Calculating...(iter=7) 4.123668 sec
+Calculating...(iter=8) 4.125644 sec
+Calculating...(iter=9) 4.126821 sec
+Validating...
+Result: VALID
+Avg. time: 4.138532 sec
+Avg. throughput: 33.209590 GFLOPS
+
+--------------------------------------------------
+결과 (스레드 개수 = 2)
+--------------------------------------------------
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 2
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 2.110054 sec
+Calculating...(iter=1) 2.095042 sec
+Calculating...(iter=2) 2.226769 sec
+Calculating...(iter=3) 2.202022 sec
+Calculating...(iter=4) 2.152626 sec
+Calculating...(iter=5) 2.152292 sec
+Calculating...(iter=6) 2.169543 sec
+Calculating...(iter=7) 2.265393 sec
+Calculating...(iter=8) 2.221586 sec
+Calculating...(iter=9) 2.136424 sec
+Validating...
+Result: VALID
+Avg. time: 2.173175 sec
+Avg. throughput: 63.243386 GFLOPS
+
+--------------------------------------------------
+결과 (스레드 개수 = 4)
+--------------------------------------------------
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 4
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 1.077425 sec
+Calculating...(iter=1) 1.088280 sec
+Calculating...(iter=2) 1.083902 sec
+Calculating...(iter=3) 1.114488 sec
+Calculating...(iter=4) 1.073621 sec
+Calculating...(iter=5) 1.096308 sec
+Calculating...(iter=6) 1.074707 sec
+Calculating...(iter=7) 1.095700 sec
+Calculating...(iter=8) 1.137695 sec
+Calculating...(iter=9) 1.099565 sec
+Validating...
+Result: VALID
+Avg. time: 1.094169 sec
+Avg. throughput: 125.610355 GFLOPS
+
+--------------------------------------------------
+결과 (스레드 개수 = 8)
+--------------------------------------------------
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 8
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.557193 sec
+Calculating...(iter=1) 0.557685 sec
+Calculating...(iter=2) 0.573048 sec
+Calculating...(iter=3) 0.558459 sec
+Calculating...(iter=4) 0.574960 sec
+Calculating...(iter=5) 0.558964 sec
+Calculating...(iter=6) 0.565103 sec
+Calculating...(iter=7) 0.572437 sec
+Calculating...(iter=8) 0.555480 sec
+Calculating...(iter=9) 0.618424 sec
+Validating...
+Result: VALID
+Avg. time: 0.569175 sec
+Avg. throughput: 241.470365 GFLOPS
+
+--------------------------------------------------
+결과 (스레드 개수 = 16)
+--------------------------------------------------
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 16
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.391072 sec
+Calculating...(iter=1) 0.392619 sec
+Calculating...(iter=2) 0.428603 sec
+Calculating...(iter=3) 0.392991 sec
+Calculating...(iter=4) 0.380571 sec
+Calculating...(iter=5) 0.394641 sec
+Calculating...(iter=6) 0.398152 sec
+Calculating...(iter=7) 0.399196 sec
+Calculating...(iter=8) 0.393541 sec
+Calculating...(iter=9) 0.388633 sec
+Validating...
+Result: VALID
+Avg. time: 0.396002 sec
+Avg. throughput: 347.066350 GFLOPS
+
+--------------------------------------------------
+결과 (스레드 개수 = 32)
+--------------------------------------------------
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 32
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.285398 sec
+Calculating...(iter=1) 0.311279 sec
+Calculating...(iter=2) 0.297502 sec
+Calculating...(iter=3) 0.321424 sec
+Calculating...(iter=4) 0.304854 sec
+Calculating...(iter=5) 0.287115 sec
+Calculating...(iter=6) 0.312258 sec
+Calculating...(iter=7) 0.316804 sec
+Calculating...(iter=8) 0.290280 sec
+Calculating...(iter=9) 0.266172 sec
+Validating...
+Result: VALID
+Avg. time: 0.299309 sec
+Avg. throughput: 459.188057 GFLOPS
+
+--------------------------------------------------
+결과 (스레드 개수 = 64)
+--------------------------------------------------
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 64
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.302119 sec
+Calculating...(iter=1) 0.306563 sec
+Calculating...(iter=2) 0.289676 sec
+Calculating...(iter=3) 0.316056 sec
+Calculating...(iter=4) 0.291953 sec
+Calculating...(iter=5) 0.309377 sec
+Calculating...(iter=6) 0.290687 sec
+Calculating...(iter=7) 0.286878 sec
+Calculating...(iter=8) 0.287268 sec
+Calculating...(iter=9) 0.288834 sec
+Validating...
+Result: VALID
+Avg. time: 0.296941 sec
+Avg. throughput: 462.849240 GFLOPS
+
+--------------------------------------------------
+결과 (스레드 개수 = 128)
+--------------------------------------------------
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 128
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.297528 sec
+Calculating...(iter=1) 0.286363 sec
+Calculating...(iter=2) 0.310293 sec
+Calculating...(iter=3) 0.290249 sec
+Calculating...(iter=4) 0.299992 sec
+Calculating...(iter=5) 0.310597 sec
+Calculating...(iter=6) 0.300651 sec
+Calculating...(iter=7) 0.302353 sec
+Calculating...(iter=8) 0.288858 sec
+Calculating...(iter=9) 0.279884 sec
+Validating...
+Result: VALID
+Avg. time: 0.296677 sec
+Avg. throughput: 463.261672 GFLOPS
+
+--------------------------------------------------
+결과 (스레드 개수 = 256)
+--------------------------------------------------
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 256
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.285115 sec
+Calculating...(iter=1) 0.304876 sec
+Calculating...(iter=2) 0.310202 sec
+Calculating...(iter=3) 0.313086 sec
+Calculating...(iter=4) 0.294883 sec
+Calculating...(iter=5) 0.274709 sec
+Calculating...(iter=6) 0.292641 sec
+Calculating...(iter=7) 0.317537 sec
+Calculating...(iter=8) 0.318284 sec
+Calculating...(iter=9) 0.300059 sec
+Validating...
+Result: VALID
+Avg. time: 0.301139 sec
+Avg. throughput: 456.396721 GFLOPS
+
