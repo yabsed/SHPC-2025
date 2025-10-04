@@ -32,8 +32,7 @@ static void *matmul_kernel(void *arg) {
     for (int j = 0; j < N; ++j) {
       float sum = 0.0f;
       for (int k = 0; k < K; ++k) {
-        // C[i][j] += A[i][k] * B[k][j]
-        sum += A[i * K + k] * B[k * N + j];
+        sum += A[i * K + k] * B[j * K + k];
       }
       C[i * N + j] = sum;
     }
@@ -50,9 +49,20 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K,
     exit(EXIT_FAILURE);
   }
 
+  // ====================== 
+
+  float *B_t = (float *)malloc(N * K * sizeof(float));
+
+  for (int k = 0; k < K; ++k) {
+    for (int j = 0; j < N; ++j) {
+      B_t[j * K + k] = B[k * N + j];
+    }
+  }
+  // ======================
+
   int err;
   for (int t = 0; t < num_threads; ++t) {
-    args[t].A = A, args[t].B = B, args[t].C = C, args[t].M = M, args[t].N = N,
+    args[t].A = A, args[t].B = B_t, args[t].C = C, args[t].M = M, args[t].N = N,
     args[t].K = K, args[t].num_threads = num_threads, args[t].rank = t;
     err = pthread_create(&threads[t], NULL, matmul_kernel, (void *)&args[t]);
     if (err) {
@@ -68,4 +78,6 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K,
       exit(EXIT_FAILURE);
     }
   }
+
+  free(B_t);
 }

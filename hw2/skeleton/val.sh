@@ -1,5 +1,6 @@
 #!/bin/bash
 
+make
 srun --nodes=1 --exclusive numactl --physcpubind 0-63 ./main -v -t 26 831 538 2304
 srun --nodes=1 --exclusive numactl --physcpubind 0-63 ./main -v -t 9 3305 1864 3494
 srun --nodes=1 --exclusive numactl --physcpubind 0-63 ./main -v -t 38 618 3102 1695

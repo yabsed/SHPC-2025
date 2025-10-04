@@ -1,0 +1,22 @@
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 32
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 3.669169 sec
+Calculating...(iter=1) 3.951273 sec
+Calculating...(iter=2) 3.692878 sec
+Calculating...(iter=3) 3.640863 sec
+Calculating...(iter=4) 3.614914 sec
+Calculating...(iter=5) 4.023737 sec
+Calculating...(iter=6) 3.562844 sec
+Calculating...(iter=7) 3.828770 sec
+Calculating...(iter=8) 3.688140 sec
+Calculating...(iter=9) 3.806831 sec
+Validating...
+Result: VALID
+Avg. time: 3.747942 sec
+Avg. throughput: 36.670513 GFLOPS
