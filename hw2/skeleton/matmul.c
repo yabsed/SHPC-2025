@@ -4,7 +4,7 @@
 #include <string.h>
 #include <immintrin.h> 
 
-#define BLOCK_SIZE 64
+#define BLOCK_SIZE 128
 
 struct thread_arg {
   const float *A;
