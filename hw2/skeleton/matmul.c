@@ -7,14 +7,14 @@
 #define BLOCK_SIZE 128
 
 struct thread_arg {
-    const float *A;
-    const float *B_t;
-    float *C;
-    int M;
-    int N;
-    int K;
-    int num_threads;
-    int rank;
+  const float *A;
+  const float *B;
+  float *C;
+  int M;
+  int N;
+  int K;
+  int num_threads;
+  int rank; /* id of this thread */
 } args[256];
 static pthread_t threads[256];
 
@@ -28,10 +28,10 @@ static inline float hsum_avx(__m256 v) {
     return _mm_cvtss_f32(sum);
 }
 
-static void *matmul_kernel_simd(void *arg) {
+static void *matmul_kernel(void *arg) {
     struct thread_arg *input = (struct thread_arg *)arg;
     const float *A = (*input).A;
-    const float *B_t = (*input).B_t;
+    const float *B_t = (*input).B;
     float *C = (*input).C;
     int M = (*input).M;
     int N = (*input).N;
@@ -144,52 +144,40 @@ static void *matmul_kernel_simd(void *arg) {
 void matmul(const float *A, const float *B, float *C, int M, int N, int K,
             int num_threads) {
 
-    if (num_threads > 256) {
-        fprintf(stderr, "num_threads must be <= 256\n");
-        exit(EXIT_FAILURE);
-    }
 
     float *B_t = (float *)malloc((size_t)N * K * sizeof(float));
     if (B_t == NULL) {
         fprintf(stderr, "Failed to allocate memory for transposed matrix\n");
         exit(EXIT_FAILURE);
     }
-    // Transpose B to B_t for cache-friendly access
     for (int k = 0; k < K; ++k) {
         for (int j = 0; j < N; ++j) {
             B_t[j * K + k] = B[k * N + j];
         }
     }
-    
-    // C must be initialized to 0 for the if(kk==0) logic to work across threads,
-    // but the logic inside the kernel handles initialization, so memset is not strictly needed here.
-    // It's good practice to zero it out anyway to avoid uninitialized reads.
-    // memset(C, 0, (size_t)M * N * sizeof(float));
+
+    if (num_threads > 256) {
+        fprintf(stderr, "num_threads must be <= 256\n");
+        exit(EXIT_FAILURE);
+    }
 
     int err;
     for (int t = 0; t < num_threads; ++t) {
-        args[t].A = A;
-        args[t].B_t = B_t;
-        args[t].C = C;
-        args[t].M = M;
-        args[t].N = N;
-        args[t].K = K;
-        args[t].num_threads = num_threads;
-        args[t].rank = t;
-        
-        err = pthread_create(&threads[t], NULL, matmul_kernel_simd, (void *)&args[t]);
-        if (err) {
-            printf("pthread_create(%d) failed with err %d\n", t, err);
-            exit(EXIT_FAILURE);
-        }
+      args[t].A = A, args[t].B = B_t, args[t].C = C, args[t].M = M, args[t].N = N,
+      args[t].K = K, args[t].num_threads = num_threads, args[t].rank = t;
+      err = pthread_create(&threads[t], NULL, matmul_kernel, (void *)&args[t]);
+      if (err) {
+        printf("pthread_create(%d) failed with err %d\n", t, err);
+        exit(EXIT_FAILURE);
+      }
     }
 
     for (int t = 0; t < num_threads; ++t) {
-        err = pthread_join(threads[t], NULL);
-        if (err) {
-            printf("pthread_join(%d) failed with err %d\n", t, err);
-            exit(EXIT_FAILURE);
-        }
+      err = pthread_join(threads[t], NULL);
+      if (err) {
+        printf("pthread_join(%d) failed with err %d\n", t, err);
+        exit(EXIT_FAILURE);
+      }
     }
 
     free(B_t);
