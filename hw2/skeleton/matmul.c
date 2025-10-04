@@ -28,6 +28,16 @@ static void *matmul_kernel(void *arg) {
   /*
   TODO: FILL IN HERE
   */
+  for (int i = rank; i < M; i += num_threads) {
+    for (int j = 0; j < N; ++j) {
+      float sum = 0.0f;
+      for (int k = 0; k < K; ++k) {
+        // C[i][j] += A[i][k] * B[k][j]
+        sum += A[i * K + k] * B[k * N + j];
+      }
+      C[i * N + j] = sum;
+    }
+  }
 
   return NULL;
 }
