@@ -1,7 +1,7 @@
 ==================================================
                  행렬 곱셈 성능 측정 결과
 ==================================================
-실행 시간: Sun 05 Oct 2025 05:40:45 AM KST
+실행 시간: Sun 05 Oct 2025 05:51:49 AM KST
 
 --------------------------------------------------
 결과 (스레드 개수 = 1)
@@ -14,20 +14,20 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 4.078519 sec
-Calculating...(iter=1) 4.053883 sec
-Calculating...(iter=2) 4.043551 sec
-Calculating...(iter=3) 4.050003 sec
-Calculating...(iter=4) 4.063014 sec
-Calculating...(iter=5) 4.050040 sec
-Calculating...(iter=6) 4.051633 sec
-Calculating...(iter=7) 4.053501 sec
-Calculating...(iter=8) 4.049844 sec
-Calculating...(iter=9) 4.047402 sec
+Calculating...(iter=0) 3.919396 sec
+Calculating...(iter=1) 3.893353 sec
+Calculating...(iter=2) 3.880714 sec
+Calculating...(iter=3) 3.880281 sec
+Calculating...(iter=4) 3.880880 sec
+Calculating...(iter=5) 3.881353 sec
+Calculating...(iter=6) 3.879596 sec
+Calculating...(iter=7) 3.880868 sec
+Calculating...(iter=8) 3.880464 sec
+Calculating...(iter=9) 3.881069 sec
 Validating...
 Result: VALID
-Avg. time: 4.054139 sec
-Avg. throughput: 33.900897 GFLOPS
+Avg. time: 3.885797 sec
+Avg. throughput: 35.369563 GFLOPS
 
 --------------------------------------------------
 결과 (스레드 개수 = 2)
@@ -40,20 +40,20 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 2.143845 sec
-Calculating...(iter=1) 2.063786 sec
-Calculating...(iter=2) 2.076386 sec
-Calculating...(iter=3) 2.094922 sec
-Calculating...(iter=4) 2.101989 sec
-Calculating...(iter=5) 2.100530 sec
-Calculating...(iter=6) 2.069185 sec
-Calculating...(iter=7) 2.125719 sec
-Calculating...(iter=8) 2.069733 sec
-Calculating...(iter=9) 2.070725 sec
+Calculating...(iter=0) 2.064056 sec
+Calculating...(iter=1) 1.987346 sec
+Calculating...(iter=2) 1.990578 sec
+Calculating...(iter=3) 2.002518 sec
+Calculating...(iter=4) 1.986406 sec
+Calculating...(iter=5) 1.980705 sec
+Calculating...(iter=6) 2.004500 sec
+Calculating...(iter=7) 2.018938 sec
+Calculating...(iter=8) 1.977208 sec
+Calculating...(iter=9) 1.963732 sec
 Validating...
 Result: VALID
-Avg. time: 2.091682 sec
-Avg. throughput: 65.707382 GFLOPS
+Avg. time: 1.997599 sec
+Avg. throughput: 68.802087 GFLOPS
 
 --------------------------------------------------
 결과 (스레드 개수 = 4)
@@ -66,20 +66,20 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 1.069457 sec
-Calculating...(iter=1) 1.096119 sec
-Calculating...(iter=2) 1.091529 sec
-Calculating...(iter=3) 1.102671 sec
-Calculating...(iter=4) 1.125019 sec
-Calculating...(iter=5) 1.084956 sec
-Calculating...(iter=6) 1.107929 sec
-Calculating...(iter=7) 1.081350 sec
-Calculating...(iter=8) 1.091356 sec
-Calculating...(iter=9) 1.085660 sec
+Calculating...(iter=0) 1.011548 sec
+Calculating...(iter=1) 1.015420 sec
+Calculating...(iter=2) 1.051487 sec
+Calculating...(iter=3) 1.043570 sec
+Calculating...(iter=4) 1.089044 sec
+Calculating...(iter=5) 1.036232 sec
+Calculating...(iter=6) 1.033859 sec
+Calculating...(iter=7) 1.033546 sec
+Calculating...(iter=8) 1.041876 sec
+Calculating...(iter=9) 1.094185 sec
 Validating...
 Result: VALID
-Avg. time: 1.093605 sec
-Avg. throughput: 125.675174 GFLOPS
+Avg. time: 1.045077 sec
+Avg. throughput: 131.510877 GFLOPS
 
 --------------------------------------------------
 결과 (스레드 개수 = 8)
@@ -92,20 +92,20 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 0.611970 sec
-Calculating...(iter=1) 0.565357 sec
-Calculating...(iter=2) 0.578095 sec
-Calculating...(iter=3) 0.564111 sec
-Calculating...(iter=4) 0.575616 sec
-Calculating...(iter=5) 0.566993 sec
-Calculating...(iter=6) 0.592511 sec
-Calculating...(iter=7) 0.588286 sec
-Calculating...(iter=8) 0.581733 sec
-Calculating...(iter=9) 0.568950 sec
+Calculating...(iter=0) 0.573164 sec
+Calculating...(iter=1) 0.539354 sec
+Calculating...(iter=2) 0.528390 sec
+Calculating...(iter=3) 0.538768 sec
+Calculating...(iter=4) 0.532090 sec
+Calculating...(iter=5) 0.542607 sec
+Calculating...(iter=6) 0.531532 sec
+Calculating...(iter=7) 0.555628 sec
+Calculating...(iter=8) 0.557604 sec
+Calculating...(iter=9) 0.529600 sec
 Validating...
 Result: VALID
-Avg. time: 0.579362 sec
-Avg. throughput: 237.224611 GFLOPS
+Avg. time: 0.542874 sec
+Avg. throughput: 253.169290 GFLOPS
 
 --------------------------------------------------
 결과 (스레드 개수 = 16)
@@ -118,20 +118,20 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 0.406952 sec
-Calculating...(iter=1) 0.383183 sec
-Calculating...(iter=2) 0.378292 sec
-Calculating...(iter=3) 0.379568 sec
-Calculating...(iter=4) 0.400314 sec
-Calculating...(iter=5) 0.375271 sec
-Calculating...(iter=6) 0.390423 sec
-Calculating...(iter=7) 0.400318 sec
-Calculating...(iter=8) 0.393811 sec
-Calculating...(iter=9) 0.389985 sec
+Calculating...(iter=0) 0.350110 sec
+Calculating...(iter=1) 0.353417 sec
+Calculating...(iter=2) 0.367745 sec
+Calculating...(iter=3) 0.376835 sec
+Calculating...(iter=4) 0.354281 sec
+Calculating...(iter=5) 0.373316 sec
+Calculating...(iter=6) 0.352474 sec
+Calculating...(iter=7) 0.312268 sec
+Calculating...(iter=8) 0.363155 sec
+Calculating...(iter=9) 0.357023 sec
 Validating...
 Result: VALID
-Avg. time: 0.389812 sec
-Avg. throughput: 352.577857 GFLOPS
+Avg. time: 0.356062 sec
+Avg. throughput: 385.996799 GFLOPS
 
 --------------------------------------------------
 결과 (스레드 개수 = 32)
@@ -144,20 +144,20 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 0.282690 sec
-Calculating...(iter=1) 0.288784 sec
-Calculating...(iter=2) 0.289968 sec
-Calculating...(iter=3) 0.271323 sec
-Calculating...(iter=4) 0.270825 sec
-Calculating...(iter=5) 0.292896 sec
-Calculating...(iter=6) 0.267025 sec
-Calculating...(iter=7) 0.279536 sec
-Calculating...(iter=8) 0.271260 sec
-Calculating...(iter=9) 0.285878 sec
+Calculating...(iter=0) 0.275483 sec
+Calculating...(iter=1) 0.260626 sec
+Calculating...(iter=2) 0.260368 sec
+Calculating...(iter=3) 0.249109 sec
+Calculating...(iter=4) 0.267700 sec
+Calculating...(iter=5) 0.254783 sec
+Calculating...(iter=6) 0.254981 sec
+Calculating...(iter=7) 0.258957 sec
+Calculating...(iter=8) 0.270625 sec
+Calculating...(iter=9) 0.256858 sec
 Validating...
 Result: VALID
-Avg. time: 0.280018 sec
-Avg. throughput: 490.821056 GFLOPS
+Avg. time: 0.260949 sec
+Avg. throughput: 526.689098 GFLOPS
 
 --------------------------------------------------
 결과 (스레드 개수 = 64)
@@ -170,20 +170,20 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 0.280632 sec
-Calculating...(iter=1) 0.293054 sec
-Calculating...(iter=2) 0.283914 sec
-Calculating...(iter=3) 0.280338 sec
-Calculating...(iter=4) 0.285551 sec
-Calculating...(iter=5) 0.273298 sec
-Calculating...(iter=6) 0.293848 sec
-Calculating...(iter=7) 0.278683 sec
-Calculating...(iter=8) 0.281457 sec
-Calculating...(iter=9) 0.287643 sec
+Calculating...(iter=0) 0.269816 sec
+Calculating...(iter=1) 0.259538 sec
+Calculating...(iter=2) 0.257311 sec
+Calculating...(iter=3) 0.275841 sec
+Calculating...(iter=4) 0.258682 sec
+Calculating...(iter=5) 0.266100 sec
+Calculating...(iter=6) 0.273372 sec
+Calculating...(iter=7) 0.264367 sec
+Calculating...(iter=8) 0.262169 sec
+Calculating...(iter=9) 0.265184 sec
 Validating...
 Result: VALID
-Avg. time: 0.283842 sec
-Avg. throughput: 484.209620 GFLOPS
+Avg. time: 0.265238 sec
+Avg. throughput: 518.172055 GFLOPS
 
 --------------------------------------------------
 결과 (스레드 개수 = 128)
@@ -196,20 +196,20 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 0.281033 sec
-Calculating...(iter=1) 0.291706 sec
-Calculating...(iter=2) 0.267899 sec
-Calculating...(iter=3) 0.280925 sec
-Calculating...(iter=4) 0.281147 sec
-Calculating...(iter=5) 0.272219 sec
-Calculating...(iter=6) 0.282195 sec
-Calculating...(iter=7) 0.271289 sec
-Calculating...(iter=8) 0.278115 sec
-Calculating...(iter=9) 0.269082 sec
+Calculating...(iter=0) 0.261286 sec
+Calculating...(iter=1) 0.272551 sec
+Calculating...(iter=2) 0.279568 sec
+Calculating...(iter=3) 0.257516 sec
+Calculating...(iter=4) 0.258534 sec
+Calculating...(iter=5) 0.251460 sec
+Calculating...(iter=6) 0.281322 sec
+Calculating...(iter=7) 0.248058 sec
+Calculating...(iter=8) 0.274355 sec
+Calculating...(iter=9) 0.263522 sec
 Validating...
 Result: VALID
-Avg. time: 0.277561 sec
-Avg. throughput: 495.166533 GFLOPS
+Avg. time: 0.264817 sec
+Avg. throughput: 518.995668 GFLOPS
 
 --------------------------------------------------
 결과 (스레드 개수 = 256)
@@ -222,18 +222,18 @@ Options:
   Validation: on
 
 Initializing... done!
-Calculating...(iter=0) 0.281793 sec
-Calculating...(iter=1) 0.278442 sec
-Calculating...(iter=2) 0.290473 sec
-Calculating...(iter=3) 0.290659 sec
-Calculating...(iter=4) 0.282555 sec
-Calculating...(iter=5) 0.302523 sec
-Calculating...(iter=6) 0.291171 sec
-Calculating...(iter=7) 0.290831 sec
-Calculating...(iter=8) 0.290931 sec
-Calculating...(iter=9) 0.290984 sec
+Calculating...(iter=0) 0.266398 sec
+Calculating...(iter=1) 0.266214 sec
+Calculating...(iter=2) 0.262318 sec
+Calculating...(iter=3) 0.286143 sec
+Calculating...(iter=4) 0.285373 sec
+Calculating...(iter=5) 0.291203 sec
+Calculating...(iter=6) 0.287257 sec
+Calculating...(iter=7) 0.292949 sec
+Calculating...(iter=8) 0.246404 sec
+Calculating...(iter=9) 0.274285 sec
 Validating...
 Result: VALID
-Avg. time: 0.289036 sec
-Avg. throughput: 475.507920 GFLOPS
+Avg. time: 0.275854 sec
+Avg. throughput: 498.230183 GFLOPS
 

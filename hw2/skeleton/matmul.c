@@ -122,13 +122,13 @@ static void *matmul_kernel(void *arg) {
         const int i_end = ii + BLOCK_SIZE < M ? ii + BLOCK_SIZE : M;
         const int M_block_dim = i_end - ii;
 
-        for (int jj = 0; jj < N; jj += BLOCK_SIZE) {
-            const int j_end = jj + BLOCK_SIZE < N ? jj + BLOCK_SIZE : N;
-            const int N_block_dim = j_end - jj;
+        for (int kk = 0; kk < K; kk += BLOCK_SIZE) {
+            const int k_end = kk + BLOCK_SIZE < K ? kk + BLOCK_SIZE : K;
+            const int K_block_dim = k_end - kk;
 
-            for (int kk = 0; kk < K; kk += BLOCK_SIZE) {
-                const int k_end = kk + BLOCK_SIZE < K ? kk + BLOCK_SIZE : K;
-                const int K_block_dim = k_end - kk;
+            for (int jj = 0; jj < N; jj += BLOCK_SIZE) {
+                const int j_end = jj + BLOCK_SIZE < N ? jj + BLOCK_SIZE : N;
+                const int N_block_dim = j_end - jj;
 
                 // A와 B의 현재 블록을 연속된 메모리 공간으로 패킹
                 pack_A_panel(&A[ii * K + kk], packed_A, M_block_dim, K_block_dim, K);
