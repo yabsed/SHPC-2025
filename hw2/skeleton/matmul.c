@@ -19,7 +19,7 @@ struct thread_arg {
 static pthread_t threads[256];
 
 
-static void *matmul_kernel_simd(void *arg) {
+static void *matmul_kernel(void *arg) {
   struct thread_arg *input = (struct thread_arg *)arg;
   const float *A = (*input).A;
   const float *B_t = (*input).B_t;
@@ -30,42 +30,39 @@ static void *matmul_kernel_simd(void *arg) {
   int num_threads = (*input).num_threads;
   int rank = (*input).rank;
 
-  for (int ii = rank * BLOCK_SIZE; ii < M; ii += num_threads * BLOCK_SIZE) {
-    for (int jj = 0; jj < N; jj += BLOCK_SIZE) {
-      for (int kk = 0; kk < K; kk += BLOCK_SIZE) {
-        
-        for (int i = ii; i < ii + BLOCK_SIZE && i < M; ++i) {
-          for (int j = jj; j < jj + BLOCK_SIZE && j < N; ++j) {
-            
-            __m256 sum_vec = _mm256_setzero_ps();
-            
-            int k_end = kk + BLOCK_SIZE < K ? kk + BLOCK_SIZE : K;
+  // 병렬화: 각 스레드가 처리할 행(row)을 나누어 가집니다.
+  for (int i = rank; i < M; i += num_threads) {
+    for (int j = 0; j < N; ++j) {
+      
+      // C[i][j]의 전체 내적(dot product)을 계산합니다.
+      __m256 sum_vec = _mm256_setzero_ps();
 
-            int k = kk;
-            for (; k + 7 < k_end; k += 8) {
-              __m256 a_vec = _mm256_loadu_ps(&A[i * K + k]);
-              __m256 b_vec = _mm256_loadu_ps(&B_t[j * K + k]);
-              
-              sum_vec = _mm256_fmadd_ps(a_vec, b_vec, sum_vec);
-            }
-
-            float partial_sum[8];
-            _mm256_storeu_ps(partial_sum, sum_vec);
-            float scalar_sum = partial_sum[0] + partial_sum[1] + partial_sum[2] + partial_sum[3] +
-                               partial_sum[4] + partial_sum[5] + partial_sum[6] + partial_sum[7];
-
-            for (; k < k_end; ++k) {
-              scalar_sum += A[i * K + k] * B_t[j * K + k];
-            }
-
-            C[i * N + j] += scalar_sum;
-          }
-        }
+      int k = 0;
+      // k 루프의 벡터화된 부분 (8개씩 처리)
+      for (; k + 7 < K; k += 8) {
+        __m256 a_vec = _mm256_loadu_ps(&A[i * K + k]);
+        __m256 b_vec = _mm256_loadu_ps(&B_t[j * K + k]);
+        sum_vec = _mm256_fmadd_ps(a_vec, b_vec, sum_vec);
       }
+      
+      // 벡터 레지스터의 8개 값을 하나의 스칼라 값으로 합산
+      float partial_sum[8];
+      _mm256_storeu_ps(partial_sum, sum_vec);
+      float total_sum = partial_sum[0] + partial_sum[1] + partial_sum[2] + partial_sum[3] +
+                        partial_sum[4] + partial_sum[5] + partial_sum[6] + partial_sum[7];
+
+      // 남은 1~7개의 원소를 스칼라로 마저 계산
+      for (; k < K; ++k) {
+        total_sum += A[i * K + k] * B_t[j * K + k];
+      }
+
+      // 최종 결과를 C 행렬에 대입
+      C[i * N + j] = total_sum;
     }
   }
   return NULL;
 }
+
 
 void matmul(const float *A, const float *B, float *C, int M, int N, int K,
             int num_threads) {
@@ -99,7 +96,7 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K,
     args[t].num_threads = num_threads;
     args[t].rank = t;
     
-    err = pthread_create(&threads[t], NULL, matmul_kernel_simd, (void *)&args[t]);
+    err = pthread_create(&threads[t], NULL, matmul_kernel, (void *)&args[t]);
     if (err) {
       printf("pthread_create(%d) failed with err %d\n", t, err);
       exit(EXIT_FAILURE);
