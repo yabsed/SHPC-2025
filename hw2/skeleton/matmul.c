@@ -18,6 +18,14 @@ struct thread_arg {
 } args[256];
 static pthread_t threads[256];
 
+static inline float hsum_avx(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_hadd_ps(sum, sum);
+    sum = _mm_hadd_ps(sum, sum);
+    return _mm_cvtss_f32(sum);
+}
 
 static void *matmul_kernel_simd(void *arg) {
   struct thread_arg *input = (struct thread_arg *)arg;
@@ -33,45 +41,40 @@ static void *matmul_kernel_simd(void *arg) {
 
   for (int ii = rank * BLOCK_SIZE; ii < M; ii += num_threads * BLOCK_SIZE) {
     for (int jj = 0; jj < N; jj += BLOCK_SIZE) {
-
-      // Box => [ii, ii+Box), [jj, jj+Box)
-
       for (int kk = 0; kk < K; kk += BLOCK_SIZE) {
 
-        // Inner Product => [kk, kk+Box)
+        const int i_end = ii + BLOCK_SIZE < M ? ii + BLOCK_SIZE : M;
+        for (int i = ii; i < i_end; ++i) {
 
-        for (int i = ii; i < ii + BLOCK_SIZE && i < M; ++i) {
+          
 
-          // Cache A[i][kk,kk+Box) 
-          const float *a_row = &A[i * K];
+          const int j_end = jj + BLOCK_SIZE < N ? jj + BLOCK_SIZE : N;
+          for (int j = jj; j < j_end; ++j) {
 
-          for (int j = jj; j < jj + BLOCK_SIZE && j < N; ++j) {
-
-            // Cache B^T[j][kk,kk+Box) 
+            const float *a_row = &A[i * K];
             const float *b_column = &B_t[j * K];
 
-            int k = kk;
             int k_end = kk + BLOCK_SIZE < K ? kk + BLOCK_SIZE : K;
-
+            int k = kk;
             __m256 sum_vec = _mm256_setzero_ps();
 
             for (; k + 7 < k_end; k += 8) {
               __m256 a_vec = _mm256_loadu_ps(a_row + k);
               __m256 b_vec = _mm256_loadu_ps(b_column + k);
-
               sum_vec = _mm256_fmadd_ps(a_vec, b_vec, sum_vec);
             }
 
-            float partial_sum[8];
-            _mm256_storeu_ps(partial_sum, sum_vec);
-            float scalar_sum = partial_sum[0] + partial_sum[1] + partial_sum[2] + partial_sum[3] +
-                               partial_sum[4] + partial_sum[5] + partial_sum[6] + partial_sum[7];
+            float sum = hsum_avx(sum_vec);
 
             for (; k < k_end; ++k) {
-              scalar_sum += a_row[k] * b_column[k];
+              sum += a_row[k] * b_column[k];
             }
 
-            C[i * N + j] += scalar_sum;
+            if (kk == 0) {
+              C[i * N + j] = sum;
+            } else {
+              C[i * N + j] += sum;
+            }
           }
         }
       }
@@ -99,7 +102,7 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K,
     }
   }
   
-  memset(C, 0, (size_t)M * N * sizeof(float));
+  // memset(C, 0, (size_t)M * N * sizeof(float));
 
   int err;
   for (int t = 0; t < num_threads; ++t) {
