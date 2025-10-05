@@ -2,15 +2,15 @@
 
 ## 1번 : Theoretical Peak Performance of CPU
 
-### (a) 실습 서버의 계산 노드에 장착된 CPU의 모델명
+### 1-1번 실습 서버의 계산 노드에 장착된 CPU의 모델명
 
 `lscpu` => `Intel(R) Xeon(R) Silver 4210R CPU @ 2.40GHz`
 
-### (b) 실습 서버의 계산 노드에 장착된 CPU의 개수 (socket 수)
+### 1-2번 실습 서버의 계산 노드에 장착된 CPU의 개수 (socket 수)
 
 `lscpu` => `Socket(s): 2`
 
-### (c) base clock frequency와 boost clock frequency
+### 1-3번 base clock frequency와 boost clock frequency
 
 - Base Clock : `lscpu` => `(...) Model name: Intel(R) Xeon(R) Silver 4210R CPU @ 2.40GHz ` => 2.40GHz
 - Boost Clock : `lscpu` => `(...) CPU max MHz: 3200.0000` => 3.20GHz
@@ -24,7 +24,7 @@
     - 전력 소비량
     - 사용 중이 코어 갯수
 
-### (d) CPU 하나의 physical 코어 개수와 logical 코어 개수
+### 1-4번 CPU 하나의 physical 코어 개수와 logical 코어 개수
 
 - `lscpu`
 
@@ -38,7 +38,7 @@
   - 물리적인 하드웨어의 최대 성능을 측정해야 하므로
   - **실제 연산 유닛**의 갯수인 물리 코어 수를 기준으로 계산해야 합니다.
 
-### (e) 코어당, 클럭당 AVX512 instruction 최대 연산량
+### 1-5번 코어당, 클럭당 AVX512 instruction 최대 연산량
 
 1. Instruction 하나 당 연산 개수 : `32 operations/instruction`
    - 하나의 AVX-512 명령어는 `16개`의 FP32 데이터를 처리
@@ -58,7 +58,7 @@
  = 64 FP32 operations/cycle
 ```
 
-### (f) theoretical peak performance
+### 1-6번 theoretical peak performance
 
 ```
 (CPU 소켓 수)×(소켓 당 코어 수)×(Clock Frequency)×(코어 당, 사이클 당 연산 수)
@@ -67,11 +67,11 @@
 
 ## 2번 : Matrix Multiplication using PThread
 
-### 사용된 병렬화 방식
+### 2-1번 사용된 병렬화 방식
 
 본 보고서에서는 행렬곱을 최대한 빠르게 구현하기 위한 다양한 방식들을 다룹니다.
 
-### (A) 기본 병렬 구현 (Baseline)
+#### (A) 기본 병렬 구현 (Baseline)
 
 가장 기본적인 병렬 행렬 곱셈 코드입니다.
 
@@ -97,7 +97,7 @@ for (int i = rank; i < M; i += num_threads) {
   - `B[k * N + j]` : `k`가 1 증가할 때마다 메모리 주소가 `N`만큼 건너뛰게 됩니다.
     - 공간적 지역성(Spatial Locality)을 크게 해치며, CPU 캐시 미스(Cache Miss)를 유발합니다.
 
-### (B) 행렬 B 전치 (Matrix Transposition)
+#### (B) 행렬 B 전치 (Matrix Transposition)
 
 `B` 행렬의 비효율적인 메모리 접근 문제를 해결하기 위해
 **전치 행렬**을 도입합니다.
@@ -128,7 +128,7 @@ for (int k = 0; k < K; ++k) {
   - `A`와 `B_t` 모두 순차적으로 접근되면서 캐시 효율이 향상됩니다.
 - Avg. throughput: **36.67 GFLOPS**
 
-### (C) 캐시 블로킹 (Cache Blocking)
+#### (C) 캐시 블로킹 (Cache Blocking)
 
 ![](img3.png)
 
@@ -165,7 +165,7 @@ for (int ii = rank * BLOCK_SIZE; ii < M; ii += num_threads * BLOCK_SIZE) {
   - 시간적 지역성(Temporal Locality)이 개선됩니다.
 - Avg. throughput: **40.99 GFLOPS**
 
-### (D) SIMD (AVX) 벡터화 도입
+#### (D) SIMD (AVX) 벡터화 도입
 
 CPU가 한 번에 여러 개의 데이터에 대해 동일한 연산을 수행할 수 있도록 하는 **SIMD(Single Instruction, Multiple Data)** 기법을 적용하여 계산 자체를 가속화합니다. 여기서는 256비트 AVX(Advanced Vector Extensions)를 사용합니다.
 
@@ -202,7 +202,7 @@ C[i * N + j] += scalar_sum;
 - Avg. throughput: **94.89 GFLOPS**
 
 
-### (E) 블록 크기 튜닝
+#### (E) 블록 크기 튜닝
 
 
 **`BLOCK_SIZE` 상수 변경**:
@@ -214,7 +214,7 @@ C[i * N + j] += scalar_sum;
 - 하드웨어에 적합한 블록 크기를 찾아 성능이 향상되었습니다.  
 - Avg. throughput: **135.56 GFLOPS**
 
-### (F) SIMD 로직 및 누적 방식 개선
+#### (F) SIMD 로직 및 누적 방식 개선
 
 벡터 레지스터의 수평 합(horizontal sum)을 효율적인 내장 함수로 구현하고, 결과 행렬 `C`의 누적 방식을 변경합니다.
 
@@ -249,7 +249,7 @@ static inline float hsum_avx(__m256 v) {
 ```
 - Avg. throughput: **154.18 GFLOPS**
 
-### (G) 루프 언롤링 (Loop Unrolling)
+#### (G) 루프 언롤링 (Loop Unrolling)
 
 **`matmul_kernel`의 `i` 루프 구조 변경**: `i`를 1씩 증가시키는 대신, 4씩 증가시키며 4개의 `sum_vec` 레지스터를 사용하여 4개 행의 결과를 동시에 계산합니다.
 ```c
@@ -288,7 +288,7 @@ for (; i < i_end; ++i) { ... }
 - 데이터 재사용 및 ILP 극대화로 성능이 향상되었습니다. 
 - Avg. throughput: **220.16 GFLOPS**
 
-### (H) 전치 행렬 생성 최적화 (Tiling)
+#### (H) 전치 행렬 생성 최적화 (Tiling)
 
 이제 행렬 곱셈 커널 자체의 성능이 매우 높아졌기 때문에, 연산 시작 전 `B` 행렬을 전치하는 과정이 병목이 될 수 있습니다. 이 전치 과정 또한 캐시 블로킹(타일링)을 적용하여 최적화합니다.
 
@@ -313,7 +313,7 @@ void transpose_B_optimized(float *B_t, const float *B, int N, int K) {
 - Avg. throughput: **278.67 GFLOPS**
 
 
-### (I) 전치 행렬 생성 최적화 (AVX)
+#### (I) 전치 행렬 생성 최적화 (AVX)
 
 전치 과정을 AVX를 사용하여 더욱 가속화합니다. 8x8 크기의 블록을 레지스터 내에서 직접 전치하여 메모리 접근을 최소화합니다.
 
@@ -356,7 +356,7 @@ row7 = _mm256_permute2f128_ps(__tt3, __tt7, 0x31);
 - 전처리 시간이 더욱 단축되어 미세한 성능 향상을 가져왔습니다 
 - Avg. throughput: **287.76 GFLOPS**
 
-### (J) 마이크로 커널 (Outer-Product) 도입
+#### (J) 마이크로 커널 (Outer-Product) 도입
 
 최적화의 패러다임을 전환합니다. `B`를 전치하고 내적(dot-product)을 계산하는 방식에서 벗어나, **전치 없이 외적(outer-product) 기반의 마이크로 커널**을 사용하는 방식으로 변경합니다. 이는 BLAS와 같은 고성능 라이브러리의 핵심 아이디어입니다.
 
@@ -396,7 +396,7 @@ row7 = _mm256_permute2f128_ps(__tt3, __tt7, 0x31);
     - 전치 오버헤드가 없고, 메모리 접근 패턴도 매우 효율적입니다.
 - Avg. throughput: **469.82 GFLOPS**
 
-### (K) 메모리 패킹 (Memory Packing)
+#### (K) 메모리 패킹 (Memory Packing)
 
 마지막 최적화 단계로, 마이크로 커널이 항상 연속적인 메모리에 접근하도록 **메모리 패킹**을 도입합니다. 이는 캐시 블로킹의 효과를 극대화하고 TLB(Translation Lookaside Buffer) 미스를 줄여줍니다.
 
@@ -424,9 +424,11 @@ row7 = _mm256_permute2f128_ps(__tt3, __tt7, 0x31);
 - **효과**: 패킹 오버헤드가 있지만, 마이크로 커널에서의 성능 향상 효과가 이를 상쇄하고도 남아 최종적으로 **최고 성능**을 달성했습니다 
 - Avg. throughput: **505.41 GFLOPS**
 
-### 성능의 변천사
+#### 성능의 변천사
 
-| 버전 | 핵심 최적화 기법              | 평균 성능 (GFLOPS) |
+<img src="img.png" width="500">
+
+| 버전 | 핵심 최적화 기법              | 평균 성능(GFLOPS) |
 | :--- | :---------------------------- | :----------------- |
 | 1    | 기본 병렬 구현                | (매우 느림)        |
 | 2    | 행렬 전치 (Transpose)         | 36.67              |
@@ -440,3 +442,60 @@ row7 = _mm256_permute2f128_ps(__tt3, __tt7, 0x31);
 | 10   | 마이크로 커널 (Outer-Product) | 469.82             |
 | 11   | 메모리 패킹 (Packing)         | **505.41**         |
 
+#### Citation
+
+위 표에 등장한 최적화 기법들은 
+**Google Gemini**와의 대화를 통해 생각하게 된 것임을 밝힙니다. 
+
+### 2-2번 스레드 갯수에 따른 행렬곱 성능
+
+<img src="img2.png" width="500px">
+
+| 스레드 개수 | 평균 처리량 (GFLOPS) |
+| :--- | :--- |
+| 1 | 35.4 |
+| 2 | 68.8 |
+| 4 | 131.5 |
+| 8 | 253.2 |
+| 16 | 386.0  |
+| **32** | **526.7**  |
+| 64 | 518.2  |
+| 128 | 519.0  |
+| 256 | 498.2  |
+
+
+* **초기 성능 향상의 이유**
+    - 행렬 곱셈은 각 원소를 독립적으로 계산할 수 있어 병렬화에 매우 유리한 작업입니다. 
+    - 사용 가능한 물리적 CPU 코어 수까지 스레드를 늘리면 
+    - 스레드 수에 비례하여 더 많은 연산을 동시에 처리할 수 있습니다. 
+
+* **성능 포화 및 저하의 이유**:
+    - 물리적 코어의 한계
+        - 셸 스크립트는 `numactl`을 통해 작업을 **64개의 물리적 CPU 코어**에 바인딩합니다. 
+        - 스레드 수가 이를 초과하면, 하나의 코어가 여러 스레드를 번갈아 처리해야 하는 **컨텍스트 스위칭**이 발생합니다. 
+    - 메모리 대역폭 병목
+        - 모든 CPU 코어가 동시에 **메모리**에서 데이터를 읽고 쓰려고 경쟁하면서 
+        - 시스템의 메모리 대역폭이 한계에 도달할 수 있습니다. 
+    - 스레딩 오버헤드
+        - 스레드를 관리하는 **운영체제의 부담**이 스레드 수에 따라 증가합니다. 
+
+* **32개**의 스레드를 사용하는 것이 가장 효율적인 갯수라고 볼 수 있습니다. 
+
+### 2-3번 더 높은 성능을 달성하기 위한 방법
+
+* Peak Performance 대비 최대 **17.15**%의 성능을 보입니다. 
+```
+이론적 최고 성능 : 3072 GFLOPS
+실측 최고 성능 : 스레드 32개 사용 시 526.7GFLOPS
+526.7 GFLOPS / 3072 GFLOPS = 17.15%
+``` 
+
+* 개선 방안
+    - **AVX-512 명령어셋**을 활용할 수 있습니다. 
+    - 스레드에 작업을 **동적으로 할당**해 일이 먼저 끝난 스레드가 아직 처리되지 않은 블록을 가져와 처리할 수 있습니다. 
+        ```c
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int ii = 0; ii < M; ii += BLOCK_SIZE) {
+            // ... matmul_kernel의 블록 단위 작업 ...
+        }
+        ```
