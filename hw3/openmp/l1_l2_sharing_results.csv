@@ -1,7 +1,0 @@
-test_case,threads,cpu_list,block_size,gflops
-single_core,1,0,32,9.331919
-separate_cores,2,0,1,32,18.388653
-hyper_threading,2,0,32,32,10.648704
-single_core,1,0,64,11.819583
-separate_cores,2,0,1,64,22.911838
-hyper_threading,2,0,32,64,15.598031

@@ -13,7 +13,7 @@
 # ==============================================================================
 
 # --- 공통 설정 ---
-THREADS=1
+THREADS=16
 # 기본 컴파일 플래그
 COMMON_CFLAGS="-O3 -Wall -march=native -fopenmp"
 
@@ -22,7 +22,7 @@ COMMON_CFLAGS="-O3 -Wall -march=native -fopenmp"
 # [Part 2] L2 / L3 캐시 크기 측정 (사용자 입력 대기)
 # ==============================================================================
 
-# Part 1의 결과를 바탕으로 사용자에게 최적의 BS 값을 입력받음
+# Part 1의 결과를 바탕으로 사용자에게 최적의 BS 값을 입력받음 : 32
 read -p "L2/L3 테스트에 사용할 최적의 BLOCK_SIZE를 입력하세요 (예: 288): " OPTIMAL_BS
 
 # 입력값 검증 (숫자인지 확인)
@@ -81,7 +81,7 @@ for S in $S_RANGE; do
   # === 중요 수정 ===
   # Part 1과 동일하게 8개의 스레드를 0-31 코어에 바인딩해야 합니다.
   # (기존 `physcpubind=0`은 8개 스레드를 0번 코어 하나에 묶어버려 테스트가 망가집니다)
-  RESULT=$(srun --nodes=1 --exclusive numactl --physcpubind 0-31 ./main -t $THREADS -n $ITERATIONS_L2 $M $N $K)
+  RESULT=$(srun --nodes=1 --exclusive numactl --physcpubind 0-15 ./main -t $THREADS -n $ITERATIONS_L2 $M $N $K)
   # =================
   
   GFLOPS=$(echo "$RESULT" | grep "Avg. throughput" | awk '{print $3}')
