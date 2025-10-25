@@ -1,0 +1,82 @@
+Dynamic
+
+shpc059@login2:~/shpc2025/hw3/prob1/test2$ bash run_performance.sh
+srun: job 1722220 queued and waiting for resources
+srun: job 1722220 has been allocated resources
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 32
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.780594 sec
+Calculating...(iter=1) 0.682828 sec
+Calculating...(iter=2) 0.724952 sec
+Calculating...(iter=3) 0.774533 sec
+Calculating...(iter=4) 0.687556 sec
+Calculating...(iter=5) 0.688035 sec
+Calculating...(iter=6) 0.687662 sec
+Calculating...(iter=7) 0.684604 sec
+Calculating...(iter=8) 0.700956 sec
+Calculating...(iter=9) 0.708429 sec
+Validating...
+Result: VALID
+Avg. time: 0.712015 sec
+Avg. throughput: 193.028164 GFLOPS
+
+Static
+shpc059@login2:~/shpc2025/hw3/prob1/test2$ bash run_performance.sh
+srun: job 1722247 queued and waiting for resources
+srun: job 1722247 has been allocated resources
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 32
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.776631 sec
+Calculating...(iter=1) 0.634792 sec
+Calculating...(iter=2) 0.632796 sec
+Calculating...(iter=3) 0.793085 sec
+Calculating...(iter=4) 0.635827 sec
+Calculating...(iter=5) 0.630710 sec
+Calculating...(iter=6) 0.631170 sec
+Calculating...(iter=7) 0.630417 sec
+Calculating...(iter=8) 0.633304 sec
+Calculating...(iter=9) 0.788440 sec
+Validating...
+Result: VALID
+Avg. time: 0.678717 sec
+Avg. throughput: 202.498093 GFLOPS
+
+Guidied
+
+shpc059@login2:~/shpc2025/hw3/prob1/test2$ bash run_performance.sh
+srun: job 1722273 queued and waiting for resources
+srun: job 1722273 has been allocated resources
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 32
+  Number of iterations: 10
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.752531 sec
+Calculating...(iter=1) 0.680118 sec
+Calculating...(iter=2) 0.717650 sec
+Calculating...(iter=3) 0.739007 sec
+Calculating...(iter=4) 0.677213 sec
+Calculating...(iter=5) 0.671932 sec
+Calculating...(iter=6) 0.676935 sec
+Calculating...(iter=7) 0.678311 sec
+Calculating...(iter=8) 0.696113 sec
+Calculating...(iter=9) 0.773388 sec
+Validating...
+Result: VALID
+Avg. time: 0.706320 sec
+Avg. throughput: 194.584575 GFLOPS
