@@ -13,7 +13,7 @@
 # ==============================================================================
 
 # --- 공통 설정 ---
-THREADS=16
+THREADS=8
 # 기본 컴파일 플래그
 COMMON_CFLAGS="-O3 -Wall -march=native -fopenmp"
 
@@ -22,14 +22,7 @@ COMMON_CFLAGS="-O3 -Wall -march=native -fopenmp"
 # [Part 2] L2 / L3 캐시 크기 측정 (사용자 입력 대기)
 # ==============================================================================
 
-# Part 1의 결과를 바탕으로 사용자에게 최적의 BS 값을 입력받음 : 32
-read -p "L2/L3 테스트에 사용할 최적의 BLOCK_SIZE를 입력하세요 (예: 288): " OPTIMAL_BS
-
-# 입력값 검증 (숫자인지 확인)
-if ! [[ "$OPTIMAL_BS" =~ ^[0-9]+$ && $OPTIMAL_BS -gt 0 ]]; then
-    echo "오류: 유효한 숫자를 입력해야 합니다."
-    exit 1
-fi
+OPTIMAL_BS=32
 
 echo "--- [Part 2] L2/L3 캐시 측정을 시작합니다 (OPTIMAL_BS=$OPTIMAL_BS) ---"
 echo "(Target: L2=32MiB, L3=44MiB)"
@@ -54,8 +47,8 @@ ITERATIONS_L2=3
 # S=1672와 S=1960 부근의 성능 하락을 관찰하기에 매우 적합합니다.
 # 따라서 S_RANGE는 수정할 필요가 없습니다.
 # ========================
-S_RANGE=$(seq 256 128 8192) 
-OUTPUT_FILE_L2="l2_l3_size_results.csv"
+S_RANGE=$(seq 256 32 4096) 
+OUTPUT_FILE_L2="l2_l3_size_results2.csv"
 
 # 1. 최적의 BS로 재컴파일 (한 번만 수행)
 echo "Recompiling with fixed OPTIMAL_BS = $OPTIMAL_BS..."
@@ -81,7 +74,7 @@ for S in $S_RANGE; do
   # === 중요 수정 ===
   # Part 1과 동일하게 8개의 스레드를 0-31 코어에 바인딩해야 합니다.
   # (기존 `physcpubind=0`은 8개 스레드를 0번 코어 하나에 묶어버려 테스트가 망가집니다)
-  RESULT=$(srun --nodes=1 --exclusive numactl --physcpubind 0-15 ./main -t $THREADS -n $ITERATIONS_L2 $M $N $K)
+  RESULT=$(srun --nodes=1 --exclusive numactl --physcpubind 0-7 ./main -t $THREADS -n $ITERATIONS_L2 $M $N $K)
   # =================
   
   GFLOPS=$(echo "$RESULT" | grep "Avg. throughput" | awk '{print $3}')

@@ -1,18 +1,18 @@
 #!/bin/bash
 
-THREADS=16
+THREADS=8
 COMMON_CFLAGS="-O3 -Wall -march=native -fopenmp"
 
 echo "--- [Part 1] L1 캐시 크기 측정을 시작합니다 (Target: 1MiB) ---"
 
-M_L1=1
-N_L1=687194767
-K_L1=1
-ITERATIONS_L1=5
+M_L1=4096
+N_L1=4096
+K_L1=4096
+ITERATIONS_L1=2
 
-BS_RANGE="$(seq 1152 2 1184)"
+BS_RANGE="$(seq 8 4 92) $(seq 96 16 496) $(seq 512 64 2048)"
 
-OUTPUT_FILE_L1="l1l1l1l13.csv"
+OUTPUT_FILE_L1="results.csv"
 echo "block_size,working_set_kb,gflops" > $OUTPUT_FILE_L1
 
 for BS in $BS_RANGE; do
@@ -26,7 +26,7 @@ for BS in $BS_RANGE; do
     exit 1
   fi
 
-  RESULT=$(srun --nodes=1 --exclusive numactl --physcpubind 0-15 ./main -t $THREADS -n $ITERATIONS_L1 $M_L1 $N_L1 $K_L1)
+  RESULT=$(srun --nodes=1 --exclusive numactl --physcpubind 0-7 ./main -t $THREADS -n $ITERATIONS_L1 $M_L1 $N_L1 $K_L1)
   GFLOPS=$(echo "$RESULT" | grep "Avg. throughput" | awk '{print $3}')
 
   WORKING_SET_BYTES=$((3 * BS * BS * 4))

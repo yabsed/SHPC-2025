@@ -10,13 +10,17 @@ N_L1=4096
 K_L1=4096
 ITERATIONS_L1=2
 
-BS_RANGE="$(seq 8 4 92) $(seq 96 16 496) $(seq 512 64 2048)"
+BS_RANGE="$(seq 1 1 100)"
 
-OUTPUT_FILE_L1="l1_size_results.csv"
+OUTPUT_FILE_L1="results2.csv"
 echo "block_size,working_set_kb,gflops" > $OUTPUT_FILE_L1
 
 for BS in $BS_RANGE; do
   echo "L1 Test: BLOCK_SIZE = $BS..."
+
+  M_L1=$((BS * 64))
+  N_L1=$((BS * 64))
+  K_L1=$((BS * 64))
 
   make clean > /dev/null 2>&1
   make CPPFLAGS="$COMMON_CFLAGS -DBLOCK_SIZE=$BS" > /dev/null 2>&1
