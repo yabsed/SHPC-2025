@@ -1,12 +1,12 @@
 // 타일 크기 (M방향 16, N방향 16)
-#define TS_M 16
-#define TS_N 16
+#define TS_M 32
+#define TS_N 32
 
 // Work-per-thread (N방향 4). float4를 사용하므로 4
 #define WPT_N 4
 
 // K방향 타일 크기 (공유 메모리 로딩/계산 단위)
-#define TS_K 16
+#define TS_K 32
 
 __kernel void sgemm(__global float *A, __global float *B, __global float *C, int M, int N, int K) {
     

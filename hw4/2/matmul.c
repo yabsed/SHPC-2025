@@ -46,7 +46,7 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
   
   // Local work size (워크 그룹 크기)
   // kernel.cl의 TS_N (16), TS_M (16)에 해당
-  const size_t local_work_size[2] = { 16, 16 }; 
+  const size_t local_work_size[2] = { 32, 32 }; 
   
   // Work-per-thread (N방향). float4 사용 시 4
   const int WPT_N = 4; 
