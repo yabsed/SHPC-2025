@@ -22,7 +22,46 @@ static cl_kernel kernel;
 static cl_mem a_d, b_d, c_d;
 
 void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
-  // TODO: FILL_IN_HERE
+  // 1. 호스트 메모리(A, B) -> 디바이스 메모리(a_d, b_d) 복사
+  // 비동기(non-blocking)로 큐에 추가합니다.
+  err = clEnqueueWriteBuffer(queue, a_d, CL_FALSE, 0, M * K * sizeof(float), A, 0, NULL, NULL);
+  CHECK_ERROR(err);
+  err = clEnqueueWriteBuffer(queue, b_d, CL_FALSE, 0, K * N * sizeof(float), B, 0, NULL, NULL);
+  CHECK_ERROR(err);
+
+  // 2. 커널 인자 설정
+  err = clSetKernelArg(kernel, 0, sizeof(cl_mem), &a_d);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 1, sizeof(cl_mem), &b_d);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 2, sizeof(cl_mem), &c_d);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 3, sizeof(int), &M);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 4, sizeof(int), &N);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 5, sizeof(int), &K);
+  CHECK_ERROR(err);
+
+  // 3. Global / Local work size 정의
+  // 16x16 크기의 2D 로컬 워크 그룹(타일)을 사용합니다.
+  const size_t local_work_size[2] = { 16, 16 };
+  
+  // Global work size는 C 행렬의 크기(M, N)에 맞춰 설정하되,
+  // local work size의 배수로 올림(round up) 처리합니다.
+  size_t global_work_size[2];
+  global_work_size[0] = (N + local_work_size[0] - 1) / local_work_size[0] * local_work_size[0]; // N (cols)
+  global_work_size[1] = (M + local_work_size[1] - 1) / local_work_size[1] * local_work_size[1]; // M (rows)
+
+  // 4. 커널 실행을 큐에 추가
+  err = clEnqueueNDRangeKernel(queue, kernel, 2, NULL, global_work_size, local_work_size, 0, NULL, NULL);
+  CHECK_ERROR(err);
+
+  // 5. 디바이스 메모리(c_d) -> 호스트 메모리(C) 복사
+  // 동기(blocking)로 실행하여, 큐의 모든 작업(쓰기, 커널 실행)이
+  // 완료된 후 결과를 읽어옵니다.
+  err = clEnqueueReadBuffer(queue, c_d, CL_TRUE, 0, M * N * sizeof(float), C, 0, NULL, NULL);
+  CHECK_ERROR(err);
 }
 
 static void print_platform_info(cl_platform_id platform) {
@@ -122,4 +161,13 @@ void matmul_initialize(int M, int N, int K) {
   CHECK_ERROR(err);
 }
 
-void matmul_finalize() {}
+void matmul_finalize() {
+  // `matmul_initialize`에서 생성한 OpenCL 리소스를 해제합니다.
+  CHECK_ERROR(clReleaseMemObject(a_d));
+  CHECK_ERROR(clReleaseMemObject(b_d));
+  CHECK_ERROR(clReleaseMemObject(c_d));
+  CHECK_ERROR(clReleaseKernel(kernel));
+  CHECK_ERROR(clReleaseProgram(program));
+  CHECK_ERROR(clReleaseCommandQueue(queue));
+  CHECK_ERROR(clReleaseContext(context));
+}
