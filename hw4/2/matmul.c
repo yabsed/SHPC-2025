@@ -22,13 +22,11 @@ static cl_kernel kernel;
 static cl_mem a_d, b_d, c_d;
 
 void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
-  // 1. 호스트 메모리(A, B) -> 디바이스 메모리(a_d, b_d) 복사 (비동기)
   err = clEnqueueWriteBuffer(queue, a_d, CL_FALSE, 0, M * K * sizeof(float), A, 0, NULL, NULL);
   CHECK_ERROR(err);
   err = clEnqueueWriteBuffer(queue, b_d, CL_FALSE, 0, K * N * sizeof(float), B, 0, NULL, NULL);
   CHECK_ERROR(err);
 
-  // 2. 커널 인자 설정
   err = clSetKernelArg(kernel, 0, sizeof(cl_mem), &a_d);
   CHECK_ERROR(err);
   err = clSetKernelArg(kernel, 1, sizeof(cl_mem), &b_d);
@@ -42,33 +40,20 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
   err = clSetKernelArg(kernel, 5, sizeof(int), &K);
   CHECK_ERROR(err);
 
-  // 3. Global / Local work size 정의 (벡터화 커널 기준)
-  
-  // Local work size (워크 그룹 크기)
-  // kernel.cl의 TS_N (16), TS_M (16)에 해당
   const size_t local_work_size[2] = { 32, 32 }; 
   
-  // Work-per-thread (N방향). float4 사용 시 4
   const int WPT_N = 4; 
 
   size_t global_work_size[2];
 
-  // N(cols) 방향: N개의 열을 WPT_N(4)개씩 묶어 처리 (float4)
-  // 총 (N / WPT_N) 개의 work-item이 필요.
   size_t global_items_N = (N + WPT_N - 1) / WPT_N;
   global_work_size[0] = (global_items_N + local_work_size[0] - 1) / local_work_size[0] * local_work_size[0];
   
-  // M(rows) 방향: M개의 행을 처리
-  // 총 M 개의 work-item이 필요.
   global_work_size[1] = (M + local_work_size[1] - 1) / local_work_size[1] * local_work_size[1]; 
 
-
-  // 4. 커널 실행을 큐에 추가
   err = clEnqueueNDRangeKernel(queue, kernel, 2, NULL, global_work_size, local_work_size, 0, NULL, NULL);
   CHECK_ERROR(err);
 
-  // 5. 디바이스 메모리(c_d) -> 호스트 메모리(C) 복사 (동기)
-  // 이 함수는 큐의 모든 작업(쓰기, 커널 실행)이 완료될 때까지 기다립니다.
   err = clEnqueueReadBuffer(queue, c_d, CL_TRUE, 0, M * N * sizeof(float), C, 0, NULL, NULL);
   CHECK_ERROR(err);
 }
