@@ -192,3 +192,78 @@ srun --partition=class1 --gres=gpu:4 clinfo
   Max work item sizes                             1024x1024x64
   Max work group size                             1024
 ```
+
+## 4-2 코드
+
+### 병렬화 방식
+본 코드는 타일링 기법을 사용한 2D 병렬화 방식입니다. 
+
+- 최종 행렬 C(M x N)를 계산하기 위해 2차원(Row, Column)으로 "일꾼(work-item)" 그리드를 생성합니다.
+- 일꾼들을 local_work_size (32x32) 크기의 "팀(work-group)"으로 그룹화합니다. 각 팀은 C 행렬의 32x32 크기 타일 하나를 계산합니다.
+```c
+const int global_col_vec = get_global_id(0);
+const int global_row = get_global_id(1);
+const int local_col = get_local_id(0); 
+const int local_row = get_local_id(1);
+```
+- 팀(32x32=1024명)의 일꾼들은 느린 전역(Global) 메모리에서 A와 B의 타일을 Local 메모리(A_tile, B_tile)로 협력하여 복사합니다.
+```c
+int A_r = global_row;
+int A_c = t + local_col;
+if (A_r < M && A_c < K) {
+    A_tile[local_row][local_col] = A[A_r * K + A_c];
+} else {
+    A_tile[local_row][local_col] = 0.0f;
+}
+
+int B_r = t + local_row;
+int B_c_vec = get_group_id(0) * TS_N + local_col;
+int B_c = B_c_vec * WPT_N; 
+
+if (B_r < K) {
+    float4 temp_b = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    if (B_c + 0 < N) temp_b.s0 = B[B_r * N + B_c + 0];
+    if (B_c + 1 < N) temp_b.s1 = B[B_r * N + B_c + 1];
+    if (B_c + 2 < N) temp_b.s2 = B[B_r * N + B_c + 2];
+    if (B_c + 3 < N) temp_b.s3 = B[B_r * N + B_c + 3];
+    B_tile[local_row][local_col] = temp_b;
+} else {
+    B_tile[local_row][local_col] = (float4)(0.0f);
+}
+```
+- 모든 팀원이 공유 메모리 로딩을 마칠 때까지 대기(work_group_barrier)한 후, 모든 계산은 매우 빠른 공유 메모리상에서 수행됩니다.
+```c
+for (int k = 0; k < TS_K; ++k) {
+    float a_val = A_tile[local_row][k];
+    float4 b_vec = B_tile[k][local_col];
+    sum = fma(a_val, b_vec, sum);
+}
+```
+- 이 과정을 K 차원 전체에 대해 타일 단위로 반복(for (int t = ...) 루프)하여 sum에 결과를 누적합니다.
+
+### matmul.c
+
+1) matmul_initialize 
+
+- clGetPlatformIDs: 시스템에 설치된 Nvidia OpenCL 플랫폼을 찾습니다.
+- clGetDeviceIDs: 플랫폼에서 사용 가능한 GPU 디바이스를 찾습니다.
+- clCreateContext: 디바이스를 관리할 수 있는 OpenCL 컨텍스트(실행 환경)를 생성합니다.
+- clCreateCommandQueue: GPU에 명령을 전달할 통로인 커맨드 큐를 생성합니다.
+- create_and_build_program_with_source: "kernel.cl" 파일을 읽어 GPU가 이해할 수 있는 코드로 컴파일합니다
+- clCreateKernel: 컴파일된 프로그램에서 실제 실행할 sgemm 커널(함수)을 추출합니다.
+- clCreateBuffer: A, B, C 행렬 데이터를 저장할 GPU 전용 메모리 버퍼(a_d, b_d, c_d)를 할당합니다.
+
+2) matmul
+
+- clEnqueueWriteBuffer: CPU 메모리(A, B)의 데이터를 GPU 메모리(a_d, b_d)로 복사하라고 명령합니다 
+- clSetKernelArg: sgemm 커널에 필요한 인자(버퍼 주소, M, N, K 값)를 설정합니다.
+- clEnqueueNDRangeKernel: GPU 커널 실행을 명령합니다. 이때 전체 일꾼 수(global_work_size)와 팀당 일꾼 수(local_work_size)를 지정하여 병렬화 방식을 결정합니다.
+- clEnqueueReadBuffer: GPU의 계산 결과(c_d)를 다시 CPU 메모리(C)로 복사해옵니다
+
+3) matmul_finalize
+
+- clReleaseMemObject: GPU 메모리 버퍼(a_d, b_d, c_d)를 해제합니다.
+- clReleaseKernel: 커널 객체를 해제합니다.
+- clReleaseProgram: 컴파일된 프로그램 객체를 해제합니다.
+- clReleaseCommandQueue: 커맨드 큐를 해제합니다.
+- clReleaseContext: OpenCL 컨텍스트를 해제합니다.
