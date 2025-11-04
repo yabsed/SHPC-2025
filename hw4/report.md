@@ -14,11 +14,11 @@ srun --partition=class1 --gres=gpu:4 clinfo
 ```
 
 `srun --partition=class1 -gres=gpu:4 nvidia-smi`에서는 **slurm workload manager**를 사용하여
-`class1`이라는 파티션에서 GPU 리소스 4개를 요청한 뒤, 할당된 노드에서 `nvidia-smi` 명령어를 실행한다. 
+`class1`이라는 파티션에서 GPU 리소스 4개를 요청한 뒤, 할당된 노드에서 `nvidia-smi` 명령어를 실행합니다. 
 
-`-q`(Query) 플래그를 이용하면 GPU의 상태를 훨씬 더 상세한 목록 형식으로 보여준다. 
+`-q`(Query) 플래그를 이용하면 GPU의 상태를 훨씬 더 상세한 목록 형식으로 보여줍니다. 
 
-실행 결과 모든 GPU는 완전히 유휴 상태(IDLE)이였다. 
+실행 결과 모든 GPU는 완전히 유휴 상태(IDLE)이였습니다 .
  - `Memory-Usage` : `0MiB / 24576MiB`
  - `GPU-Util` : `0%`
  - `Process` : `No running processes found`
@@ -94,10 +94,10 @@ GPU 00000000:3B:00.0
 
 `srun --partition=class1 --gres=gpu:4 clinfo`에서는 이전과 동일하게
 GPU를 할당받은 후, **해당 시스템에서 사용 가능한 OpenCL** 플랫폼과 장치(CPU, GPU)의
-모든 상태 정보를 출력한다. 
+모든 상태 정보를 출력합니다. 
 
 nvidia-smi가 **NVIDIA** 드라이버와 하드웨어 상태를 보여준다면,
-`clinfo`는 **OpenCL API** 관점에서 시스템을 점검한다. 
+`clinfo`는 **OpenCL API** 관점에서 시스템을 점검합니다. 
 
 ```sh
 shpc059@login2:~$ srun --partition=class1 --gres=gpu:4 clinfo
@@ -122,7 +122,7 @@ Number of devices                                 4
 ```(4점) 실습 서버의 계산 노드에 장착된 GPU의 모델명과 노드당 장착된 GPU의 개수를 답하라.```
 
 `class1` 실습환경은 각각 4개의 노드를 가지고 있으며, 
-각 노드는 4개의 NVIDIA TITAN RTX GPU를 가진다. 
+각 노드는 4개의 NVIDIA TITAN RTX GPU를 가집니다. 
 
 ```
 shpc059@login2:~$ sinfo -N -p class1 -o "%N %G"
@@ -267,3 +267,5 @@ for (int k = 0; k < TS_K; ++k) {
 - clReleaseProgram: 컴파일된 프로그램 객체를 해제합니다.
 - clReleaseCommandQueue: 커맨드 큐를 해제합니다.
 - clReleaseContext: OpenCL 컨텍스트를 해제합니다.
+
+OpenCL을 이용한 코딩의 과정에서 ChatGPT의 도움을 받았습니다. 
