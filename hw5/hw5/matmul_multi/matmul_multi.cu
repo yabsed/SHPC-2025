@@ -4,7 +4,6 @@
 #include <stdio.h>
 #include <cuda_runtime.h>
 
-// --- 1. 커널 파라미터 (128x64 C-Tile) ---
 #define TILE_DIM 32 
 #define BLOCK_M 128
 #define BLOCK_N 64
@@ -13,8 +12,6 @@
 #define BLOCK_X 32
 #define BLOCK_Y 16 
 
-
-// CUDA 오류 체크 매크로
 #define CUDA_CALL(f)                                                           \
   {                                                                            \
     cudaError_t err = (f);                                                     \
@@ -25,13 +22,9 @@
     }                                                                          \
   }
 
-// GPU 최대 개수
 #define MAX_NUM_GPU 4
-// 사용 중인 GPU 개수 (전역 변수)
 int num_devices = 0;
 
-// --- 2. 하드웨어 한계 커널 (128x64 C-Tile, 512 스레드) ---
-// (이전과 동일한 커널)
 __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
                               int K) {
   
@@ -51,7 +44,6 @@ __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
 
   for (int t = 0; t < (K + TILE_DIM - 1) / TILE_DIM; ++t) {
     
-    // sA 로드
     #pragma unroll
     for (int i = 0; i < WPT_M; i++) { 
       int a_row_local = ty * WPT_M + i;
@@ -66,7 +58,6 @@ __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
       }
     }
 
-    // sB 로드
     #pragma unroll
     for (int i = 0; i < 2; i++) { 
       #pragma unroll
@@ -85,7 +76,6 @@ __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
     }
     __syncthreads(); 
 
-    // 연산
     for (int k = 0; k < TILE_DIM; ++k) {
       #pragma unroll
       for (int i = 0; i < WPT_M; i++) { 
@@ -98,7 +88,6 @@ __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
     __syncthreads(); 
   }
 
-  // C 글로벌 메모리에 저장
   #pragma unroll
   for (int i = 0; i < WPT_M; i++) {
     #pragma unroll
@@ -112,15 +101,11 @@ __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
   }
 }
 
-// --- 3. 전역 변수 선언 (스트림 및 이벤트 추가) ---
-
-// 디바이스 포인터 배열
 static float *a_d[MAX_NUM_GPU];
 static float *b_d[MAX_NUM_GPU];
 static float *c_d[MAX_NUM_GPU];
 static int Mbegin[MAX_NUM_GPU], Mend[MAX_NUM_GPU];
 
-// --- A, B 복사를 병렬로 처리하기 위한 다중 스트림 및 이벤트 ---
 static cudaStream_t streams_compute[MAX_NUM_GPU];
 static cudaStream_t streams_copy_A[MAX_NUM_GPU];
 static cudaStream_t streams_copy_B[MAX_NUM_GPU];
@@ -129,7 +114,6 @@ static cudaEvent_t event_A_ready[MAX_NUM_GPU];
 static cudaEvent_t event_B_ready[MAX_NUM_GPU];
 
 
-// --- 4. matmul 함수 (병렬 복사 적용 - P2P 없음) ---
 void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
 
   // Launch parallel H2D copies and kernel
@@ -138,38 +122,30 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
     
     int M_local = Mend[i] - Mbegin[i];
     
-    // 1. Stream A: A 복사
     CUDA_CALL(cudaMemcpyAsync(a_d[i], A + Mbegin[i] * K,
                          (M_local) * K * sizeof(float),
                          cudaMemcpyHostToDevice, streams_copy_A[i]));
-    // A 복사 완료 이벤트 기록
     CUDA_CALL(cudaEventRecord(event_A_ready[i], streams_copy_A[i]));
 
-    // 2. Stream B: B 복사 (각 GPU가 Host로부터 직접 받음)
     CUDA_CALL(
         cudaMemcpyAsync(b_d[i], B, K * N * sizeof(float), 
                         cudaMemcpyHostToDevice, streams_copy_B[i]));
-    // B 복사 완료 이벤트 기록
     CUDA_CALL(cudaEventRecord(event_B_ready[i], streams_copy_B[i]));
 
-    // 3. Compute Stream: A, B 이벤트 대기
     CUDA_CALL(cudaStreamWaitEvent(streams_compute[i], event_A_ready[i], 0));
     CUDA_CALL(cudaStreamWaitEvent(streams_compute[i], event_B_ready[i], 0));
     
-    // 4. Compute Stream: A, B가 준비되면 커널 런치
     dim3 blockDim(BLOCK_X, BLOCK_Y, 1); 
     dim3 gridDim((N + BLOCK_N - 1) / BLOCK_N, 
                  (M_local + BLOCK_M - 1) / BLOCK_M, 
                  1);
     matmul_kernel<<<gridDim, blockDim, 0, streams_compute[i]>>>(a_d[i], b_d[i], c_d[i], M_local, N, K);
     
-    // 5. Compute Stream: 커널 완료 후 D2H C 복사
     CUDA_CALL(cudaMemcpyAsync(C + Mbegin[i] * N, c_d[i],
                          (M_local) * N * sizeof(float),
                          cudaMemcpyDeviceToHost, streams_compute[i]));
   }
 
-  // Synchronize (Compute Stream만 동기화하면 모든 작업이 완료됨)
   for (int i = 0; i < num_devices; i++) {
     CUDA_CALL(cudaSetDevice(i));
     CUDA_CALL(cudaStreamSynchronize(streams_compute[i]));
@@ -177,7 +153,6 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
 }
 
 
-// --- 5. matmul_initialize 함수 (스트림 및 이벤트 생성) ---
 void matmul_initialize(int M, int N, int K) {
   
   CUDA_CALL(cudaGetDeviceCount(&num_devices));
@@ -211,18 +186,15 @@ void matmul_initialize(int M, int N, int K) {
     CUDA_CALL(cudaMalloc(&b_d[i], K * N * sizeof(float)));     
     CUDA_CALL(cudaMalloc(&c_d[i], M_local * N * sizeof(float))); 
     
-    // 3개의 스트림 생성
     CUDA_CALL(cudaStreamCreate(&streams_compute[i]));
     CUDA_CALL(cudaStreamCreate(&streams_copy_A[i]));
     CUDA_CALL(cudaStreamCreate(&streams_copy_B[i]));
 
-    // 2개의 이벤트 생성
     CUDA_CALL(cudaEventCreate(&event_A_ready[i]));
     CUDA_CALL(cudaEventCreate(&event_B_ready[i]));
   }
 }
 
-// --- 6. matmul_finalize 함수 (스트림 및 이벤트 파괴) ---
 void matmul_finalize() {
   
   // Free all GPU memory and destroy streams/events
@@ -232,12 +204,10 @@ void matmul_finalize() {
     CUDA_CALL(cudaFree(b_d[i]));
     CUDA_CALL(cudaFree(c_d[i]));
     
-    // 생성한 3개의 스트림 파괴
     CUDA_CALL(cudaStreamDestroy(streams_compute[i]));
     CUDA_CALL(cudaStreamDestroy(streams_copy_A[i]));
     CUDA_CALL(cudaStreamDestroy(streams_copy_B[i]));
 
-    // 생성한 2개의 이벤트 파괴
     CUDA_CALL(cudaEventDestroy(event_A_ready[i]));
     CUDA_CALL(cudaEventDestroy(event_B_ready[i]));
   }
