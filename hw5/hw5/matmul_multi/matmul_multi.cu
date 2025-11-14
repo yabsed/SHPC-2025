@@ -4,8 +4,13 @@
 #include <stdio.h>
 #include <cuda_runtime.h>
 
-#define TILE_DIM 32
+// --- 1. 누락되었던 define문 ---
 
+// 커널 파라미터
+#define TILE_DIM 32
+#define WORK_PER_THREAD 4 // 한 스레드가 맡을 C 행렬의 '행' 개수
+
+// CUDA 오류 체크 매크로
 #define CUDA_CALL(f)                                                           \
   {                                                                            \
     cudaError_t err = (f);                                                     \
@@ -16,101 +21,117 @@
     }                                                                          \
   }
 
+// GPU 최대 개수
 #define MAX_NUM_GPU 4
+// 사용 중인 GPU 개수 (전역 변수)
 int num_devices = 0;
 
-//
-// 1. 타일링 커널 (이전과 동일)
-//
+// --- 2. 고성능 커널 (256 스레드, 스레드당 4개 작업) ---
 __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
                               int K) {
   
+  // 블록 차원 (TILE_DIM, TILE_DIM / WORK_PER_THREAD) -> (32, 8) = 256 스레드
   __shared__ float sA[TILE_DIM][TILE_DIM];
   __shared__ float sB[TILE_DIM][TILE_DIM];
 
-  int tx = threadIdx.x;
-  int ty = threadIdx.y;
+  int tx = threadIdx.x; // 0..31
+  int ty = threadIdx.y; // 0..7
 
-  int row = blockDim.y * blockIdx.y + ty;
   int col = blockDim.x * blockIdx.x + tx;
+  int ty_base = ty * WORK_PER_THREAD; 
+  int row_base = blockDim.y * blockIdx.y * WORK_PER_THREAD;
 
-  float sum = 0.0f;
+  float sum[WORK_PER_THREAD] = {0.0f};
 
   for (int t = 0; t < (K + TILE_DIM - 1) / TILE_DIM; ++t) {
     
-    int a_row = row;
-    int a_col = t * TILE_DIM + tx;
-    if (a_row < M_local && a_col < K) {
-      sA[ty][tx] = A[a_row * K + a_col];
-    } else {
-      sA[ty][tx] = 0.0f;
+    // sA 로드 (256 스레드가 1024개 로드)
+    for (int i = 0; i < WORK_PER_THREAD; i++) {
+      int a_row = row_base + ty_base + i;
+      int a_col = t * TILE_DIM + tx;
+      if (a_row < M_local && a_col < K) {
+        sA[ty_base + i][tx] = A[a_row * K + a_col];
+      } else {
+        sA[ty_base + i][tx] = 0.0f;
+      }
     }
 
-    int b_row = t * TILE_DIM + ty;
-    int b_col = col;
-    if (b_row < K && b_col < N) {
-      sB[ty][tx] = B[b_row * N + b_col];
-    } else {
-      sB[ty][tx] = 0.0f;
+    // sB 로드 (256 스레드가 1024개 로드)
+    for (int i = 0; i < WORK_PER_THREAD; i++) {
+      int b_row = t * TILE_DIM + ty_base + i;
+      int b_col = col; 
+      if (b_row < K && b_col < N) {
+        sB[ty_base + i][tx] = B[b_row * N + b_col];
+      } else {
+        sB[ty_base + i][tx] = 0.0f;
+      }
     }
-
+    
     __syncthreads(); 
 
+    // 연산 (레지스터 사용)
     for (int k = 0; k < TILE_DIM; ++k) {
-      sum += sA[ty][k] * sB[k][tx];
+      for (int i = 0; i < WORK_PER_THREAD; i++) {
+        sum[i] += sA[ty_base + i][k] * sB[k][tx];
+      }
     }
 
     __syncthreads(); 
   }
 
-  if (row < M_local && col < N) {
-    C[row * N + col] = sum;
+  // C 글로벌 메모리에 저장
+  for (int i = 0; i < WORK_PER_THREAD; i++) {
+    int final_row = row_base + ty_base + i;
+    if (final_row < M_local && col < N) {
+      C[final_row * N + col] = sum[i];
+    }
   }
 }
 
-// Array of device (GPU) pointers
+// --- 3. 전역 변수 선언 ---
+
+// 디바이스 포인터 배열
 static float *a_d[MAX_NUM_GPU];
 static float *b_d[MAX_NUM_GPU];
 static float *c_d[MAX_NUM_GPU];
 static int Mbegin[MAX_NUM_GPU], Mend[MAX_NUM_GPU];
 
-//
-// 2. 각 GPU를 위한 CUDA 스트림 배열 선언
-//
+// CUDA 스트림 배열
 static cudaStream_t streams[MAX_NUM_GPU];
 
-//
-// 3. matmul 함수: 비동기 (Async) API 및 스트림 사용
-//
+
+// --- 4. matmul 함수 (비동기, 커널 런치 설정 수정) ---
 void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
 
-  // Upload A and B matrix to every GPU (Async)
+  // Upload A and B (Async)
   for (int i = 0; i < num_devices; i++) {
     CUDA_CALL(cudaSetDevice(i)); 
-    // Async 복사: A 슬라이스
     CUDA_CALL(cudaMemcpyAsync(a_d[i], A + Mbegin[i] * K,
                          (Mend[i] - Mbegin[i]) * K * sizeof(float),
                          cudaMemcpyHostToDevice, streams[i]));
-    // Async 복사: B 전체
     CUDA_CALL(
         cudaMemcpyAsync(b_d[i], B, K * N * sizeof(float), cudaMemcpyHostToDevice, streams[i]));
   }
 
-  // Launch kernel on every GPU (in stream)
+  // Launch kernel on every GPU
   for (int i = 0; i < num_devices; i++) {
     
     int M_local = Mend[i] - Mbegin[i];
     
-    dim3 blockDim(TILE_DIM, TILE_DIM, 1);
-    dim3 gridDim((N + TILE_DIM - 1) / TILE_DIM, (M_local + TILE_DIM - 1) / TILE_DIM, 1);
+    // 블록 차원 변경: (32, 8)
+    dim3 blockDim(TILE_DIM, TILE_DIM / WORK_PER_THREAD, 1); 
+    
+    // 그리드 차원 변경
+    dim3 gridDim((N + TILE_DIM - 1) / TILE_DIM, 
+                 (M_local + TILE_DIM - 1) / TILE_DIM, 
+                 1);
 
     CUDA_CALL(cudaSetDevice(i)); 
     
-    // 커널을 지정된 스트림으로 실행
     matmul_kernel<<<gridDim, blockDim, 0, streams[i]>>>(a_d[i], b_d[i], c_d[i], M_local, N, K);
   }
 
-  // Download C matrix from GPUs (Async)
+  // Download C matrix (Async)
   for (int i = 0; i < num_devices; i++) {
     CUDA_CALL(cudaSetDevice(i)); 
     CUDA_CALL(cudaMemcpyAsync(C + Mbegin[i] * N, c_d[i],
@@ -118,18 +139,15 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
                          cudaMemcpyDeviceToHost, streams[i]));
   }
 
-  // DO NOT REMOVE; NEEDED FOR TIME MEASURE
-  // main.cpp의 타이머가 정확히 측정하도록 모든 스트림이 완료될 때까지 대기
+  // Synchronize
   for (int i = 0; i < num_devices; i++) {
     CUDA_CALL(cudaSetDevice(i));
-    // cudaDeviceSynchronize() 대신 스트림 동기화 사용
     CUDA_CALL(cudaStreamSynchronize(streams[i]));
   }
 }
 
-//
-// 4. matmul_initialize: 스트림 생성
-//
+
+// --- 5. matmul_initialize 함수 (스트림 생성) ---
 void matmul_initialize(int M, int N, int K) {
   
   CUDA_CALL(cudaGetDeviceCount(&num_devices));
@@ -168,9 +186,7 @@ void matmul_initialize(int M, int N, int K) {
   }
 }
 
-//
-// 5. matmul_finalize: 스트림 파괴
-//
+// --- 6. matmul_finalize 함수 (스트림 파괴) ---
 void matmul_finalize() {
   
   // Free all GPU memory and destroy streams
