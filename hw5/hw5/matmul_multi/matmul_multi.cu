@@ -4,11 +4,20 @@
 #include <stdio.h>
 #include <cuda_runtime.h>
 
-// --- 1. 누락되었던 define문 ---
+// --- 1. 커널 파라미터 정의 (128x32 C-Tile) ---
 
-// 커널 파라미터
-#define TILE_DIM 32
-#define WORK_PER_THREAD 4 // 한 스레드가 맡을 C 행렬의 '행' 개수
+// TILE_DIM은 K방향 타일 크기 및 C타일의 N방향 크기를 결정
+#define TILE_DIM 32 
+// WORK_PER_THREAD는 한 스레드가 맡을 C 행렬의 '행' 개수 (M방향)
+#define WORK_PER_THREAD 16 // 16개로 증가!
+
+// C 블록 타일의 M방향 크기 (Block 'Height')
+// (blockDim.y * WORK_PER_THREAD) = 8 * 16 = 128
+#define BLOCK_M (TILE_DIM * 4) // 128
+// C 블록 타일의 N방향 크기 (Block 'Width')
+// (blockDim.x) = 32
+#define BLOCK_N TILE_DIM // 32
+
 
 // CUDA 오류 체크 매크로
 #define CUDA_CALL(f)                                                           \
@@ -26,64 +35,83 @@
 // 사용 중인 GPU 개수 (전역 변수)
 int num_devices = 0;
 
-// --- 2. 고성능 커널 (256 스레드, 스레드당 4개 작업) ---
+// --- 2. 초고성능 커널 (128x32 C-Tile, 스레드당 16개 작업) ---
+// 연산 집약도(Arithmetic Intensity)를 극한으로 끌어올린 커널
 __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
                               int K) {
   
-  // 블록 차원 (TILE_DIM, TILE_DIM / WORK_PER_THREAD) -> (32, 8) = 256 스레드
-  __shared__ float sA[TILE_DIM][TILE_DIM];
-  __shared__ float sB[TILE_DIM][TILE_DIM];
+  // 블록 차원 (TILE_DIM, TILE_DIM / 4) -> (32, 8) = 256 스레드
+  
+  // sA는 128x32 타일, sB는 32x32 타일
+  __shared__ float sA[BLOCK_M][TILE_DIM]; // 128x32
+  __shared__ float sB[TILE_DIM][BLOCK_N]; // 32x32
 
-  int tx = threadIdx.x; // 0..31
-  int ty = threadIdx.y; // 0..7
+  int tx = threadIdx.x; // 0..31 (N방향, K방향)
+  int ty = threadIdx.y; // 0..7  (M방향)
 
-  int col = blockDim.x * blockIdx.x + tx;
-  int ty_base = ty * WORK_PER_THREAD; 
-  int row_base = blockDim.y * blockIdx.y * WORK_PER_THREAD;
+  // C 매트릭스의 블록 기준 좌표
+  int col_base = blockIdx.x * BLOCK_N;
+  int row_base = blockIdx.y * BLOCK_M;
 
+  // C 매트릭스의 스레드 기준 좌표
+  int col_thread = col_base + tx;
+  int row_thread_base = row_base + ty * WORK_PER_THREAD; // ty * 16
+
+  // 스레드가 계산할 C 값 (레지스터 16개 사용)
   float sum[WORK_PER_THREAD] = {0.0f};
 
+  // K 방향으로 타일 이동
   for (int t = 0; t < (K + TILE_DIM - 1) / TILE_DIM; ++t) {
     
-    // sA 로드 (256 스레드가 1024개 로드)
-    for (int i = 0; i < WORK_PER_THREAD; i++) {
-      int a_row = row_base + ty_base + i;
+    // --- sA 로드 (128x32) ---
+    // 256 스레드가 4096개 로드 (스레드당 16개)
+    #pragma unroll
+    for (int i = 0; i < WORK_PER_THREAD; i++) { // i = 0..15
+      int a_row = row_thread_base + i;
       int a_col = t * TILE_DIM + tx;
       if (a_row < M_local && a_col < K) {
-        sA[ty_base + i][tx] = A[a_row * K + a_col];
+        sA[ty * WORK_PER_THREAD + i][tx] = A[a_row * K + a_col];
       } else {
-        sA[ty_base + i][tx] = 0.0f;
+        sA[ty * WORK_PER_THREAD + i][tx] = 0.0f;
       }
     }
 
-    // sB 로드 (256 스레드가 1024개 로드)
-    for (int i = 0; i < WORK_PER_THREAD; i++) {
-      int b_row = t * TILE_DIM + ty_base + i;
-      int b_col = col; 
-      if (b_row < K && b_col < N) {
-        sB[ty_base + i][tx] = B[b_row * N + b_col];
-      } else {
-        sB[ty_base + i][tx] = 0.0f;
-      }
+    // --- sB 로드 (32x32) ---
+    // 256 스레드가 1024개 로드 (스레드당 4개)
+    int thread_id = ty * TILE_DIM + tx; // 0..255
+    int sB_row_base = (thread_id / 32) * 4; // ty * 4
+    int sB_col = thread_id % 32;            // tx
+
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int b_row = t * TILE_DIM + sB_row_base + i;
+        int b_col = col_base + sB_col;
+        if (b_row < K && b_col < N) {
+            sB[sB_row_base + i][sB_col] = B[b_row * N + b_col];
+        } else {
+            sB[sB_row_base + i][sB_col] = 0.0f;
+        }
     }
     
     __syncthreads(); 
 
-    // 연산 (레지스터 사용)
+    // --- 연산 (레지스터 16개 사용) ---
     for (int k = 0; k < TILE_DIM; ++k) {
-      for (int i = 0; i < WORK_PER_THREAD; i++) {
-        sum[i] += sA[ty_base + i][k] * sB[k][tx];
+      #pragma unroll
+      for (int i = 0; i < WORK_PER_THREAD; i++) { // i = 0..15
+        sum[i] += sA[ty * WORK_PER_THREAD + i][k] * sB[k][tx];
       }
     }
 
     __syncthreads(); 
   }
 
-  // C 글로벌 메모리에 저장
+  // --- C 글로벌 메모리에 저장 ---
+  #pragma unroll
   for (int i = 0; i < WORK_PER_THREAD; i++) {
-    int final_row = row_base + ty_base + i;
-    if (final_row < M_local && col < N) {
-      C[final_row * N + col] = sum[i];
+    int final_row = row_thread_base + i;
+    if (final_row < M_local && col_thread < N) {
+      C[final_row * N + col_thread] = sum[i];
     }
   }
 }
@@ -118,12 +146,12 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
     
     int M_local = Mend[i] - Mbegin[i];
     
-    // 블록 차원 변경: (32, 8)
-    dim3 blockDim(TILE_DIM, TILE_DIM / WORK_PER_THREAD, 1); 
+    // 블록 차원: (32, 8) -> 256 threads
+    dim3 blockDim(TILE_DIM, TILE_DIM / 4, 1); 
     
-    // 그리드 차원 변경
-    dim3 gridDim((N + TILE_DIM - 1) / TILE_DIM, 
-                 (M_local + TILE_DIM - 1) / TILE_DIM, 
+    // 그리드 차원 변경: (N+31)/32, (M_local+127)/128
+    dim3 gridDim((N + BLOCK_N - 1) / BLOCK_N, 
+                 (M_local + BLOCK_M - 1) / BLOCK_M, 
                  1);
 
     CUDA_CALL(cudaSetDevice(i)); 
