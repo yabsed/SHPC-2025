@@ -5,7 +5,6 @@
 #include <cuda_runtime.h>
 
 // --- 1. 커널 파라미터 (128x64 C-Tile) ---
-// 이전과 동일한, 하드웨어 한계에 도달한 커널을 사용합니다.
 #define TILE_DIM 32 
 #define BLOCK_M 128
 #define BLOCK_N 64
@@ -52,7 +51,7 @@ __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
 
   for (int t = 0; t < (K + TILE_DIM - 1) / TILE_DIM; ++t) {
     
-    // sA 로드 (128x32)
+    // sA 로드
     #pragma unroll
     for (int i = 0; i < WPT_M; i++) { 
       int a_row_local = ty * WPT_M + i;
@@ -67,7 +66,7 @@ __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
       }
     }
 
-    // sB 로드 (32x64)
+    // sB 로드
     #pragma unroll
     for (int i = 0; i < 2; i++) { 
       #pragma unroll
@@ -84,7 +83,6 @@ __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
         }
       }
     }
-    
     __syncthreads(); 
 
     // 연산
@@ -97,7 +95,6 @@ __global__ void matmul_kernel(float *A, float *B, float *C, int M_local, int N,
         }
       }
     }
-
     __syncthreads(); 
   }
 
@@ -132,7 +129,7 @@ static cudaEvent_t event_A_ready[MAX_NUM_GPU];
 static cudaEvent_t event_B_ready[MAX_NUM_GPU];
 
 
-// --- 4. matmul 함수 (병렬 복사 적용) ---
+// --- 4. matmul 함수 (병렬 복사 적용 - P2P 없음) ---
 void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
 
   // Launch parallel H2D copies and kernel
@@ -148,7 +145,7 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
     // A 복사 완료 이벤트 기록
     CUDA_CALL(cudaEventRecord(event_A_ready[i], streams_copy_A[i]));
 
-    // 2. Stream B: B 복사
+    // 2. Stream B: B 복사 (각 GPU가 Host로부터 직접 받음)
     CUDA_CALL(
         cudaMemcpyAsync(b_d[i], B, K * N * sizeof(float), 
                         cudaMemcpyHostToDevice, streams_copy_B[i]));
