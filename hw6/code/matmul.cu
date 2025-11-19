@@ -6,64 +6,130 @@
 #include <stdio.h>
 
 // ---------------------------------------------------------------------------
-// 1. CUDA Kernel: Robust Tiled Matrix Multiplication
-//    (작은 사이즈 및 경계 처리 추가)
+// Optimized CUDA Kernel: 2D Register Tiling + Vectorized Load
 // ---------------------------------------------------------------------------
-#define TILE_SIZE 32
+// Tiling Constants
+#define BM 128
+#define BN 128
+#define BK 8
+#define TM 8
+#define TN 8
 
-__global__ void mysgemm_kernel(int M, int N, int K, const float *A, const float *B, float *C) {
-    int by = blockIdx.y;
+// Kernel definition
+__global__ void mysgemm(int M, int N, int K, const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ C) {
+    // Block index
     int bx = blockIdx.x;
-    int ty = threadIdx.y;
+    int by = blockIdx.y;
+
+    // Thread index
     int tx = threadIdx.x;
+    int ty = threadIdx.y; // 0..15
 
-    // 현재 스레드가 처리할 C 행렬의 행/열 위치
-    int row = by * TILE_SIZE + ty;
-    int col = bx * TILE_SIZE + tx;
+    // Thread ID within the block (0..255)
+    int tid = ty * blockDim.x + tx;
 
-    __shared__ float As[TILE_SIZE][TILE_SIZE];
-    __shared__ float Bs[TILE_SIZE][TILE_SIZE];
+    // Shared memory for tiling
+    // A tile: 128x8, B tile: 8x128
+    // Stored as [BK][BM] and [BK][BN] to reduce bank conflicts during read
+    __shared__ float As[BK][BM]; 
+    __shared__ float Bs[BK][BN];
 
-    float acc = 0.0f;
+    // Register accumulators (8x8 per thread)
+    // 이름 충돌 방지를 위해 c -> accum 으로 변경
+    float accum[TM][TN] = {0.0f};
 
-    // 타일 단위로 이동하며 계산
-    // K가 32 배수가 아닐 수 있으므로 올림 처리하여 반복
-    int num_tiles = (K + TILE_SIZE - 1) / TILE_SIZE;
+    // Register for operands
+    float a_reg[TM];
+    float b_reg[TN];
 
-    for (int t = 0; t < num_tiles; ++t) {
-        // 1. Load A tile (with boundary check)
-        int A_col = t * TILE_SIZE + tx;
-        if (row < M && A_col < K) {
-            As[ty][tx] = A[row * K + A_col];
-        } else {
-            As[ty][tx] = 0.0f; // 범위 밖은 0으로 채움
+    // Adjust pointers to the starting block
+    // A moves row-wise (stride K), B moves col-wise (stride N)
+    const float *A_ptr = A + by * BM * K;
+    const float *B_ptr = B + bx * BN;
+    
+    // Result pointer
+    float *C_ptr = C + (by * BM + ty * TM) * N + (bx * BN + tx * TN);
+
+    // Main Loop over K
+    for (int k = 0; k < K; k += BK) {
+        
+        // 1. Load A tile into Shared Memory
+        // Block A is 128x8 (BM x BK). Threads=256. 
+        // Each thread loads 4 floats.
+        // Load transposed into As[col][row] to facilitate coalesced read later?
+        // Let's load As[k_sub][row_sub]
+        
+        // Vectorized load (float4) is ideal, but manual indexing is safer for alignment
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            // Which element (row, col) inside the 128x8 block does this thread load?
+            int idx = tid * 4 + i;      // Range 0..1023
+            int row = idx / BK;         // 0..127
+            int col = idx % BK;         // 0..7
+            
+            // Load from Global A [row][col] -> Shared As[col][row] 
+            // Transposing here helps reading linear memory later in calculation
+            As[col][row] = A_ptr[row * K + col + k];
         }
 
-        // 2. Load B tile (with boundary check)
-        int B_row = t * TILE_SIZE + ty;
-        if (B_row < K && col < N) {
-            Bs[ty][tx] = B[B_row * N + col];
-        } else {
-            Bs[ty][tx] = 0.0f; // 범위 밖은 0으로 채움
+        // 2. Load B tile into Shared Memory
+        // Block B is 8x128 (BK x BN). Threads=256.
+        // Each thread loads 4 floats.
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int idx = tid * 4 + i;
+            int row = idx / BN;         // 0..7
+            int col = idx % BN;         // 0..127
+            
+            // Load from Global B [row][col] -> Shared Bs[row][col]
+            Bs[row][col] = B_ptr[(row + k) * N + col];
         }
 
         __syncthreads();
 
-        // 3. Compute
-        for (int k = 0; k < TILE_SIZE; ++k) {
-            acc += As[ty][k] * Bs[k][tx];
+        // 3. Compute (Outer Product)
+        #pragma unroll
+        for (int i = 0; i < BK; ++i) {
+            // Load A row fragment from shared mem into registers
+            #pragma unroll
+            for (int r = 0; r < TM; ++r) {
+                // We need A[row][i]. In shared mem we stored as As[i][row]
+                // Current thread computes C sub-block at row (ty*8 + r)
+                a_reg[r] = As[i][ty * TM + r]; 
+            }
+            
+            // Load B col fragment from shared mem into registers
+            #pragma unroll
+            for (int c = 0; c < TN; ++c) {
+                // We need B[i][col]. In shared mem Bs[i][col]
+                // Current thread computes C sub-block at col (tx*8 + c)
+                b_reg[c] = Bs[i][tx * TN + c];
+            }
+
+            // Compute outer product
+            #pragma unroll
+            for (int r = 0; r < TM; ++r) {
+                #pragma unroll
+                for (int c = 0; c < TN; ++c) {
+                    accum[r][c] += a_reg[r] * b_reg[c];
+                }
+            }
         }
         __syncthreads();
     }
 
-    // 4. Store C (with boundary check)
-    if (row < M && col < N) {
-        C[row * N + col] = acc;
+    // 4. Store result to Global Memory
+    #pragma unroll
+    for (int r = 0; r < TM; ++r) {
+        #pragma unroll
+        for (int c = 0; c < TN; ++c) {
+             C_ptr[r * N + c] = accum[r][c];
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 2. Host Code
+// Host Code
 // ---------------------------------------------------------------------------
 
 static float *d_A = nullptr;
@@ -81,18 +147,15 @@ static float *d_C = nullptr;
   }
 
 void matmul_initialize(int M, int N, int K) {
-  int rank, world_size;
+  int rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  MPI_Comm_size(MPI_COMM_WORLD, &world_size);
-
-  // 초기화 시에도 디바이스 설정 필수
   int local_device_id = rank % 4;
   CUDA_CHECK(cudaSetDevice(local_device_id));
 
+  int world_size;
+  MPI_Comm_size(MPI_COMM_WORLD, &world_size);
   int rows_per_rank = M / world_size;
 
-  // M=8, world_size=16인 경우 rows_per_rank가 0이 될 수 있음. 
-  // cudaMalloc(0)은 유효하지만 실제 사용시 주의 필요.
   if (rows_per_rank > 0) {
       CUDA_CHECK(cudaMalloc(&d_A, rows_per_rank * K * sizeof(float)));
       CUDA_CHECK(cudaMalloc(&d_C, rows_per_rank * N * sizeof(float)));
@@ -105,7 +168,6 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &world_size);
 
-  // [핵심] main.cpp에서 변경된 디바이스를 다시 복구
   int local_device_id = rank % 4;
   CUDA_CHECK(cudaSetDevice(local_device_id));
 
@@ -116,40 +178,30 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
 
   // 1. Broadcast B
   MPI_Bcast(const_cast<float *>(B), size_B_full, MPI_FLOAT, 0, MPI_COMM_WORLD);
-  CUDA_CHECK(cudaMemcpyAsync(d_B, B, size_B_full * sizeof(float),
-                             cudaMemcpyHostToDevice, 0));
+  CUDA_CHECK(cudaMemcpyAsync(d_B, B, size_B_full * sizeof(float), cudaMemcpyHostToDevice, 0));
 
   // 2. Scatter A
-  // rows_per_rank가 0이어도 MPI_Scatter는 count=0으로 안전하게 동작
-  MPI_Scatter(A, size_A_part, MPI_FLOAT, 
-              const_cast<float *>(A), size_A_part, MPI_FLOAT, 
-              0, MPI_COMM_WORLD);
+  MPI_Scatter(A, size_A_part, MPI_FLOAT, const_cast<float *>(A), size_A_part, MPI_FLOAT, 0, MPI_COMM_WORLD);
   
   if (rows_per_rank > 0) {
-      CUDA_CHECK(cudaMemcpyAsync(d_A, A, size_A_part * sizeof(float),
-                                 cudaMemcpyHostToDevice, 0));
+      CUDA_CHECK(cudaMemcpyAsync(d_A, A, size_A_part * sizeof(float), cudaMemcpyHostToDevice, 0));
 
-      // 3. Launch Kernel (with Ceil Grid Calculation)
-      dim3 dimBlock(TILE_SIZE, TILE_SIZE);
-      // (N + TILE_SIZE - 1) / TILE_SIZE 방식을 사용하여 N=8이어도 Grid=1이 되도록 함
-      dim3 dimGrid((N + TILE_SIZE - 1) / TILE_SIZE, 
-                   (rows_per_rank + TILE_SIZE - 1) / TILE_SIZE);
-
-      mysgemm_kernel<<<dimGrid, dimBlock, 0, 0>>>(rows_per_rank, N, K, d_A, d_B, d_C);
+      // Kernel Launch Config
+      // Block: 128x128 output elements
+      // ThreadBlock: 16x16 threads (each thread computes 8x8 elements)
+      dim3 dimBlock(16, 16);
+      dim3 dimGrid((N + 127) / 128, (rows_per_rank + 127) / 128);
+      
+      mysgemm<<<dimGrid, dimBlock>>>(rows_per_rank, N, K, d_A, d_B, d_C);
       CUDA_CHECK(cudaGetLastError());
 
-      // 4. Copy Result Back
-      CUDA_CHECK(cudaMemcpyAsync(C, d_C, size_C_part * sizeof(float),
-                                 cudaMemcpyDeviceToHost, 0));
+      CUDA_CHECK(cudaMemcpyAsync(C, d_C, size_C_part * sizeof(float), cudaMemcpyDeviceToHost, 0));
   }
 
-  // GPU 작업 완료 대기
   CUDA_CHECK(cudaStreamSynchronize(0));
 
-  // 5. Gather C
-  MPI_Gather(C, size_C_part, MPI_FLOAT, 
-             C, size_C_part, MPI_FLOAT, 
-             0, MPI_COMM_WORLD);
+  // 3. Gather C
+  MPI_Gather(C, size_C_part, MPI_FLOAT, C, size_C_part, MPI_FLOAT, 0, MPI_COMM_WORLD);
 }
 
 void matmul_finalize() {
