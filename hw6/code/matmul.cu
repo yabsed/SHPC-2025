@@ -28,32 +28,55 @@ __global__ void mysgemm(int M, int N, int K, const float * __restrict__ A, const
     float a_reg[TM];
     float b_reg[TN];
 
-    const float *A_ptr = A + by * BM * K;
-    const float *B_ptr = B + bx * BN;
-    float *C_ptr = C + (by * BM + ty * TM) * N + (bx * BN + tx * TN);
+    // Use 64-bit offsets for pointers to prevent overflow on large matrices
+    // A is accessed as local rows (M rows_per_rank x K)
+    const float *A_ptr = A + (size_t)by * BM * K; 
+    const float *B_ptr = B + (size_t)bx * BN;
+    
+    // Calculate global row/col base for this block for boundary checks
+    int global_row_base = by * BM;
+    int global_col_base = bx * BN;
+
+    float *C_ptr = C + ((size_t)global_row_base + ty * TM) * N + (global_col_base + tx * TN);
 
     for (int k = 0; k < K; k += BK) {
-        // Load A: Transposed in shared memory for better access patterns later
+        // Load A
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             int idx = tid * 4 + i;
-            int row = idx / BK;         // 0..127
-            int col = idx % BK;         // 0..7
-            As[col][row] = A_ptr[row * K + col + k];
+            int row = idx / BK;         // 0..127 (Row within tile)
+            int col = idx % BK;         // 0..7   (Col within tile)
+            
+            // BOUNDARY CHECK FOR A
+            // global_row = global_row_base + row
+            // global_col = k + col
+            if (global_row_base + row < M && k + col < K) {
+                As[col][row] = A_ptr[(size_t)row * K + col + k];
+            } else {
+                As[col][row] = 0.0f;
+            }
         }
 
         // Load B
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             int idx = tid * 4 + i;
-            int row = idx / BN;         // 0..7
-            int col = idx % BN;         // 0..127
-            Bs[row][col] = B_ptr[(row + k) * N + col];
+            int row = idx / BN;         // 0..7   (Row within tile)
+            int col = idx % BN;         // 0..127 (Col within tile)
+            
+            // BOUNDARY CHECK FOR B
+            // global_row = k + row
+            // global_col = global_col_base + col
+            if (k + row < K && global_col_base + col < N) {
+                Bs[row][col] = B_ptr[(size_t)(row + k) * N + col];
+            } else {
+                Bs[row][col] = 0.0f;
+            }
         }
 
         __syncthreads();
 
-        // Compute
+        // Compute (This part remains the same)
         #pragma unroll
         for (int i = 0; i < BK; ++i) {
             #pragma unroll
@@ -75,13 +98,12 @@ __global__ void mysgemm(int M, int N, int K, const float * __restrict__ A, const
         __syncthreads();
     }
 
-    // Store
+    // Store (Your existing check was correct, just ensuring type safety)
     #pragma unroll
     for (int r = 0; r < TM; ++r) {
         #pragma unroll
         for (int c = 0; c < TN; ++c) {
-             // Boundary check if needed, but problem size usually divisible by tiling
-             if ((by * BM + ty * TM + r) < M && (bx * BN + tx * TN + c) < N)
+             if ((global_row_base + ty * TM + r) < M && (global_col_base + tx * TN + c) < N)
                 C_ptr[r * N + c] = accum[r][c];
         }
     }

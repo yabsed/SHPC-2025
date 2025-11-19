@@ -5,12 +5,17 @@
 ulimit -l unlimited
 ulimit -s unlimited
 
-# 수정된 부분: -mca pml ob1 -mca btl openib,self,vader
-# (vader는 로컬 메모리 고속 통신, openib는 네트워크 고속 통신)
+# 최적화된 설정
+# 1. UCX 사용 (기본적으로 openib보다 빠름)
+# 2. CUDA Aware MPI 활성화 (GPU Direct RDMA 사용 시도)
+# 3. InfiniBand(mlx5) 강제 사용
+
 salloc -p class1 -N $NODES --exclusive --gres=gpu:4 \
     mpirun --bind-to socket \
-    -mca pml ob1 \
-    -mca btl openib,self,vader \
-    -mca btl_openib_allow_ib 1 \
+    -mca pml ucx \
+    -mca btl ^openib \
+    -mca opal_cuda_support 1 \
+    -x UCX_TLS=rc,ud,sm,self \
+    -x UCX_NET_DEVICES=mlx5_0:1 \
     -npernode 4 \
     ./main $@
