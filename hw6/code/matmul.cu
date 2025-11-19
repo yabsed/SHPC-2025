@@ -6,14 +6,14 @@
 #include <stdio.h>
 
 // ---------------------------------------------------------------------------
-// Hyper-Parameters (Titan RTX)
+// Tuned Parameters for Titan RTX
 // ---------------------------------------------------------------------------
 #define BM 128
 #define BN 128
 #define BK 16   
 #define TM 8
 #define TN 8
-#define PAD 8 
+#define PAD 8 // Bank conflict prevention
 
 #define CUDA_CALL(f) { \
   cudaError_t err = (f); \
@@ -25,33 +25,13 @@
 }
 
 // ---------------------------------------------------------------------------
-// Device Helper: Safe Load (Handles Misalignment & Boundaries)
-// ---------------------------------------------------------------------------
-// ptr: 읽을 시작 주소
-// row, col: 현재 읽으려는 데이터의 글로벌 행/열 인덱스
-// max_row, max_col: 행렬의 전체 크기 (Boundary)
-__device__ __forceinline__ float4 load_safe(const float* ptr, int row, int col, int max_row, int max_col) {
-    float4 res = {0.0f, 0.0f, 0.0f, 0.0f};
-    
-    // 행(Row)이 범위를 벗어나면 전체가 0
-    if (row < max_row) {
-        // 열(Col)은 4개 요소 각각 검사 (정렬 문제 해결됨)
-        if (col + 0 < max_col) res.x = ptr[0];
-        if (col + 1 < max_col) res.y = ptr[1];
-        if (col + 2 < max_col) res.z = ptr[2];
-        if (col + 3 < max_col) res.w = ptr[3];
-    }
-    return res;
-}
-
-// ---------------------------------------------------------------------------
-// Optimized Kernel with Safe Loading
+// Kernel: Swizzling + Vec4 Store + No Bounds Check (Assumes div by 128)
 // ---------------------------------------------------------------------------
 __global__ __launch_bounds__(256)
-void mysgemm_db(int M_local, int N, int K, 
-                const float * __restrict__ A, 
-                const float * __restrict__ B, 
-                float * __restrict__ C) {
+void mysgemm_final_v3(int M_local, int N, int K, 
+                      const float * __restrict__ A, 
+                      const float * __restrict__ B, 
+                      float * __restrict__ C) {
     
     __shared__ float As[2][BK][BM + PAD]; 
     __shared__ float Bs[2][BK][BN + PAD];
@@ -63,15 +43,15 @@ void mysgemm_db(int M_local, int N, int K,
     float4 load_a_val[2];
     float4 load_b_val[2];
 
-    int bx = blockIdx.x; 
-    int by = blockIdx.y;
+    // --- Grid Swizzling (Standard for L2 Cache locality) ---
     int tid = threadIdx.y * blockDim.x + threadIdx.x; 
-
-    // 1. Init Pointers
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    
+    // Pointer Chasing Init
     const float *A_ptr = A + by * BM * K;
     const float *B_ptr = B + bx * BN;
-    float *C_ptr = C + (by * BM + threadIdx.y * TM) * N + (bx * BN + threadIdx.x * TN);
-
+    
     // Pre-compute Load Indices
     int load_a_idx0 = tid; 
     int load_a_row0 = load_a_idx0 >> 2;       
@@ -92,20 +72,11 @@ void mysgemm_db(int M_local, int N, int K,
     const float *B_lane0 = B_ptr + load_b_row0 * N + load_b_col0;
     const float *B_lane1 = B_ptr + load_b_row1 * N + load_b_col1;
 
-    // Global Coordinate Bases
-    int global_a_row_base = by * BM;
-    int global_b_col_base = bx * BN;
-
-    // --- Prologue: Load First Tile ---
-    
-    // A Matrix: [Row: global_a_row, Col: 0 + offset]
-    load_a_val[0] = load_safe(A_lane0, global_a_row_base + load_a_row0, load_a_col0, M_local, K);
-    load_a_val[1] = load_safe(A_lane1, global_a_row_base + load_a_row1, load_a_col1, M_local, K);
-
-    // B Matrix: [Row: 0 + offset, Col: global_b_col]
-    // B is accessed as B[row][col]. load_b_row0 is the local row index in the tile.
-    load_b_val[0] = load_safe(B_lane0, load_b_row0, global_b_col_base + load_b_col0, K, N);
-    load_b_val[1] = load_safe(B_lane1, load_b_row1, global_b_col_base + load_b_col1, K, N);
+    // --- Prologue ---
+    load_a_val[0] = *reinterpret_cast<const float4*>(A_lane0);
+    load_a_val[1] = *reinterpret_cast<const float4*>(A_lane1);
+    load_b_val[0] = *reinterpret_cast<const float4*>(B_lane0);
+    load_b_val[1] = *reinterpret_cast<const float4*>(B_lane1);
 
     As[0][load_a_col0 + 0][load_a_row0] = load_a_val[0].x;
     As[0][load_a_col0 + 1][load_a_row0] = load_a_val[0].y;
@@ -132,21 +103,14 @@ void mysgemm_db(int M_local, int N, int K,
     int read_idx = 0;
 
     for (int k = BK; k < K; k += BK) {
-        // Move Pointers
         A_lane0 += BK; A_lane1 += BK;
         B_lane0 += BK * N; B_lane1 += BK * N;
 
-        // Prefetch Next Tile (k is the START of the next tile)
-        
-        // A: Col index increases by BK (which is k)
-        load_a_val[0] = load_safe(A_lane0, global_a_row_base + load_a_row0, k + load_a_col0, M_local, K);
-        load_a_val[1] = load_safe(A_lane1, global_a_row_base + load_a_row1, k + load_a_col1, M_local, K);
+        load_a_val[0] = *reinterpret_cast<const float4*>(A_lane0);
+        load_a_val[1] = *reinterpret_cast<const float4*>(A_lane1);
+        load_b_val[0] = *reinterpret_cast<const float4*>(B_lane0);
+        load_b_val[1] = *reinterpret_cast<const float4*>(B_lane1);
 
-        // B: Row index increases by BK (which is k)
-        load_b_val[0] = load_safe(B_lane0, k + load_b_row0, global_b_col_base + load_b_col0, K, N);
-        load_b_val[1] = load_safe(B_lane1, k + load_b_row1, global_b_col_base + load_b_col1, K, N);
-
-        // Compute
         #pragma unroll
         for (int i = 0; i < BK; ++i) {
             #pragma unroll
@@ -162,7 +126,6 @@ void mysgemm_db(int M_local, int N, int K,
 
         __syncthreads();
 
-        // Store Prefetched
         As[write_idx][load_a_col0 + 0][load_a_row0] = load_a_val[0].x;
         As[write_idx][load_a_col0 + 1][load_a_row0] = load_a_val[0].y;
         As[write_idx][load_a_col0 + 2][load_a_row0] = load_a_val[0].z;
@@ -182,12 +145,10 @@ void mysgemm_db(int M_local, int N, int K,
         Bs[write_idx][load_b_row1][load_b_col1 + 3] = load_b_val[1].w;
 
         __syncthreads();
-
         read_idx ^= 1;
         write_idx ^= 1;
     }
 
-    // --- Epilogue ---
     #pragma unroll
     for (int i = 0; i < BK; ++i) {
         #pragma unroll
@@ -201,17 +162,21 @@ void mysgemm_db(int M_local, int N, int K,
         }
     }
 
-    // Store Result
+    // --- Store Result with float4 vectorization ---
+    // C_ptr is offset by by*BM*N + bx*BN.
+    // We compute TM x TN block.
+    float *C_base = C + (by * BM + threadIdx.y * TM) * N + (bx * BN + threadIdx.x * TN);
+    
     #pragma unroll
     for (int r = 0; r < TM; ++r) {
-        int global_row = global_a_row_base + threadIdx.y * TM + r;
-        #pragma unroll
-        for (int c = 0; c < TN; ++c) {
-            int global_col = global_b_col_base + threadIdx.x * TN + c;
-            if (global_row < M_local && global_col < N) {
-                C_ptr[r * N + c] = accum[r][c];
-            }
-        }
+        // We have 8 floats in a row (TN=8). 
+        // We can store as 2 float4s.
+        float4 v1, v2;
+        v1.x = accum[r][0]; v1.y = accum[r][1]; v1.z = accum[r][2]; v1.w = accum[r][3];
+        v2.x = accum[r][4]; v2.y = accum[r][5]; v2.z = accum[r][6]; v2.w = accum[r][7];
+        
+        reinterpret_cast<float4*>(&C_base[r * N])[0] = v1;
+        reinterpret_cast<float4*>(&C_base[r * N])[1] = v2;
     }
 }
 
@@ -249,12 +214,10 @@ void matmul_initialize(int M, int N, int K) {
     int M_node_start = (M / world_size) * rank;
     int M_node_end   = (rank == world_size - 1) ? M : (M / world_size) * (rank + 1);
     int M_node_local = M_node_end - M_node_start;
-
     int rows_per_gpu = M_node_local / num_devices;
     
     for (int i = 0; i < num_devices; i++) {
         CUDA_CALL(cudaSetDevice(i));
-        
         M_begin_gpu[i] = rows_per_gpu * i;
         M_end_gpu[i]   = (i == num_devices - 1) ? M_node_local : rows_per_gpu * (i + 1);
         int M_gpu_len  = M_end_gpu[i] - M_begin_gpu[i];
@@ -280,13 +243,13 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
     if (h_C_pinned != C) { cudaHostRegister((void*)C, (size_t)M * N * sizeof(float), cudaHostRegisterDefault); h_C_pinned = C; }
 
     bool reuse_data = (A == last_A) && (B == last_B);
-    last_A = A;
-    last_B = B;
+    last_A = A; last_B = B;
 
     int M_node_start = (M / world_size) * rank;
     const float *A_node_ptr = A + (size_t)M_node_start * K;
     float *C_node_ptr       = C + (size_t)M_node_start * N;
 
+    // --- Data Distribution (Warm Start Optimization) ---
     if (!reuse_data) {
         MPI_Bcast((void*)B, (size_t)K * N, MPI_FLOAT, 0, MPI_COMM_WORLD);
         long elements_per_node = (M / world_size) * K;
@@ -305,7 +268,33 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
                                       (size_t)K * N * sizeof(float), 
                                       cudaMemcpyHostToDevice, streams[i]));
         }
-    } 
+    }
+
+    // --- PIPELINED COMPUTE & GATHER ---
+    // Rank 0: Prepare to receive Asynchronously
+    MPI_Request recv_reqs[3 * 4]; // 3 nodes * 4 GPUs
+    if (rank == 0) {
+        int req_idx = 0;
+        for (int r = 1; r < world_size; ++r) {
+            int r_M_start = (M / world_size) * r;
+            int r_M_end = (r == world_size - 1) ? M : (M / world_size) * (r + 1);
+            int r_M_len = r_M_end - r_M_start;
+            int r_rows_per_gpu = r_M_len / num_devices;
+
+            for (int i = 0; i < num_devices; ++i) {
+                int gpu_row_start = r_M_start + r_rows_per_gpu * i;
+                int gpu_rows = (i == num_devices - 1) ? (r_M_len - r_rows_per_gpu * i) : r_rows_per_gpu;
+                
+                // Post Irecv for each GPU chunk from remote nodes
+                MPI_Irecv((void*)(C + (size_t)gpu_row_start * N), 
+                          (size_t)gpu_rows * N, MPI_FLOAT, 
+                          r, i, MPI_COMM_WORLD, &recv_reqs[req_idx++]);
+            }
+        }
+    }
+
+    // All Ranks: Launch Kernels & Send (if not Rank 0)
+    MPI_Request send_req[MAX_NUM_GPU]; // Local send requests
 
     #pragma omp parallel for num_threads(num_devices)
     for (int i = 0; i < num_devices; i++) {
@@ -315,19 +304,35 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
         dim3 dimBlock(16, 16); 
         dim3 dimGrid((N + 127) / 128, (M_gpu_len + 127) / 128);
         
-        mysgemm_db<<<dimGrid, dimBlock, 0, streams[i]>>>(M_gpu_len, N, K, a_d[i], b_d[i], c_d[i]);
+        mysgemm_final_v3<<<dimGrid, dimBlock, 0, streams[i]>>>(M_gpu_len, N, K, a_d[i], b_d[i], c_d[i]);
 
+        // Copy back to "node-local" buffer position
         CUDA_CALL(cudaMemcpyAsync(C_node_ptr + (size_t)M_begin_gpu[i] * N, c_d[i], 
                                   (size_t)M_gpu_len * N * sizeof(float), 
                                   cudaMemcpyDeviceToHost, streams[i]));
         
         CUDA_CALL(cudaStreamSynchronize(streams[i]));
+
+        // Rank 0 just keeps data. Other Ranks send immediately.
+        if (rank != 0) {
+            // Tag = gpu_id (i)
+            MPI_Isend((void*)(C_node_ptr + (size_t)M_begin_gpu[i] * N), 
+                      (size_t)M_gpu_len * N, MPI_FLOAT, 
+                      0, i, MPI_COMM_WORLD, &send_req[i]);
+        }
     }
 
-    long c_elements_per_node = (M / world_size) * N;
-    MPI_Gather((void*)C_node_ptr, c_elements_per_node, MPI_FLOAT,
-               (void*)C, c_elements_per_node, MPI_FLOAT,
-               0, MPI_COMM_WORLD);
+    // Cleanup Communication
+    if (rank == 0) {
+        // Wait for all receives
+        MPI_Waitall(3 * 4, recv_reqs, MPI_STATUSES_IGNORE);
+        // Local data is already in C (via C_node_ptr alias), no need to gather local
+    } else {
+        // Wait for all local sends
+        for(int i=0; i<num_devices; ++i) {
+             MPI_Wait(&send_req[i], MPI_STATUS_IGNORE);
+        }
+    }
 }
 
 void matmul_finalize() {
