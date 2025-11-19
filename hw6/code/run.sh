@@ -17,5 +17,5 @@ salloc -p class1 -N $NODES --exclusive --gres=gpu:4 \
     -mca opal_cuda_support 1 \
     -x UCX_TLS=rc,ud,sm,self \
     -x UCX_NET_DEVICES=mlx5_0:1 \
-    -npernode 4 \
+    -npernode 1 \
     ./main $@
