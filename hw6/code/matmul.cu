@@ -5,9 +5,6 @@
 #include <omp.h>
 #include <stdio.h>
 
-// ---------------------------------------------------------------------------
-// Tuned Parameters
-// ---------------------------------------------------------------------------
 #define BM 128
 #define BN 128
 #define BK 16   
@@ -23,16 +20,12 @@
   } \
 }
 
-// ---------------------------------------------------------------------------
-// Kernel: Unified Scalar Kernel (Safe for all sizes)
-// ---------------------------------------------------------------------------
 __global__ __launch_bounds__(256)
 void mysgemm_kernel(int M_local, int N, int K, 
                     const float * __restrict__ A, 
                     const float * __restrict__ B, 
                     float * __restrict__ C) {
     
-    // PAD 매크로는 제거됨 (스칼라 커널에서는 사용하지 않음)
     __shared__ float As[2][BK][BM]; 
     __shared__ float Bs[2][BK][BN];
 
@@ -48,8 +41,6 @@ void mysgemm_kernel(int M_local, int N, int K,
     int write_idx = 1;
     int read_idx = 0;
 
-    // --- Prologue Load ---
-    // Global Memory -> Shared Memory (Prefetching 1st Tile)
     #pragma unroll
     for(int i=0; i<8; ++i) { 
         int t_idx = tid * 8 + i; 
@@ -78,10 +69,8 @@ void mysgemm_kernel(int M_local, int N, int K,
 
     __syncthreads();
 
-    // --- Main Loop ---
     for (int k = BK; k < K; k += BK) {
         
-        // 1. Compute on 'read_idx' (Shared Memory -> Register -> FMA)
         #pragma unroll
         for (int i = 0; i < BK; ++i) {
             #pragma unroll
@@ -93,7 +82,6 @@ void mysgemm_kernel(int M_local, int N, int K,
             }
         }
 
-        // 2. Load next tile to 'write_idx'
         #pragma unroll
         for(int i=0; i<8; ++i) {
             int t_idx = tid * 8 + i; 
@@ -101,7 +89,7 @@ void mysgemm_kernel(int M_local, int N, int K,
             int col = t_idx % BK; 
             
             int g_r = A_row_base + row;
-            int g_c = k + col; // Correct offset: k
+            int g_c = k + col; 
 
             if (g_r < M_local && g_c < K) As[write_idx][col][row] = A[g_r * K + g_c];
             else As[write_idx][col][row] = 0.0f;
@@ -113,7 +101,7 @@ void mysgemm_kernel(int M_local, int N, int K,
             int row = t_idx / BN; 
             int col = t_idx % BN; 
             
-            int g_r = k + row; // Correct offset: k
+            int g_r = k + row; 
             int g_c = B_col_base + col;
 
             if (g_r < K && g_c < N) Bs[write_idx][row][col] = B[g_r * N + g_c];
@@ -125,7 +113,6 @@ void mysgemm_kernel(int M_local, int N, int K,
         write_idx ^= 1;
     }
 
-    // --- Final Compute (Last Tile) ---
     #pragma unroll
     for (int i = 0; i < BK; ++i) {
         #pragma unroll
@@ -137,7 +124,6 @@ void mysgemm_kernel(int M_local, int N, int K,
         }
     }
 
-    // --- Store Result (Register -> Global Memory) ---
     int g_row_start = by * BM + threadIdx.y * TM;
     int g_col_start = bx * BN + threadIdx.x * TN;
 
@@ -153,10 +139,6 @@ void mysgemm_kernel(int M_local, int N, int K,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Host Logic
-// ---------------------------------------------------------------------------
-
 #define MAX_NUM_GPU 4
 static float *a_d[MAX_NUM_GPU];
 static float *b_d[MAX_NUM_GPU];
@@ -165,7 +147,6 @@ static int M_begin_gpu[MAX_NUM_GPU], M_end_gpu[MAX_NUM_GPU];
 static cudaStream_t streams[MAX_NUM_GPU];
 static int num_devices = 0;
 
-// Buffers
 static float *A_node_buffer = NULL; 
 static float *C_node_buffer = NULL; 
 static size_t A_buf_size = 0;
@@ -303,9 +284,6 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
     MPI_Request send_req[MAX_NUM_GPU];
     float *curr_C_buffer = (rank == 0) ? C : C_node_buffer;
 
-    // ---------------------------------------------------
-    // Simplified Launch Logic (Single Scalar Kernel)
-    // ---------------------------------------------------
     #pragma omp parallel for num_threads(num_devices)
     for (int i = 0; i < num_devices; i++) {
         CUDA_CALL(cudaSetDevice(i));
@@ -314,7 +292,6 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
         dim3 dimBlock(16, 16); 
         dim3 dimGrid((N + 127) / 128, (M_gpu_len + 127) / 128);
         
-        // Fast Path 조건문 및 v4 커널 호출 제거
         mysgemm_kernel<<<dimGrid, dimBlock, 0, streams[i]>>>(M_gpu_len, N, K, a_d[i], b_d[i], c_d[i]);
 
         float *dest_ptr = (rank == 0) 
