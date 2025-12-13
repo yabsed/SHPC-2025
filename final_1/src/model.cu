@@ -13,18 +13,176 @@
 std::unique_ptr<ModelLoader> g_model_loader;
 
 // ============================================================================
+// CUDA Kernels
+// ============================================================================
+
+// [MoE Gather]: Collect tokens assigned to specific experts
+__global__ void gather_moe_input_kernel(const float* x, float* sorted_x, const int* map_indices, 
+                                        int num_total_assignments, int hidden_size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_total_assignments * hidden_size) return;
+
+    int row = idx / hidden_size;     // Row in sorted_x
+    int col = idx % hidden_size;     // Hidden dimension
+    
+    int src_row = map_indices[row];  // Row in original x
+    
+    sorted_x[idx] = x[src_row * hidden_size + col];
+}
+
+// [MoE Scatter]: Accumulate expert outputs back to original positions
+__global__ void scatter_moe_output_kernel(const float* sorted_output, float* y, 
+                                          const int* map_indices, const float* weights,
+                                          int num_total_assignments, int hidden_size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_total_assignments * hidden_size) return;
+
+    int row = idx / hidden_size;
+    int col = idx % hidden_size;
+
+    int dest_row = map_indices[row]; // Row in y
+    float weight = weights[row];     // Routing weight
+    
+    float val = sorted_output[idx] * weight;
+
+    // Use atomicAdd because multiple experts might contribute to the same token
+    atomicAdd(&y[dest_row * hidden_size + col], val);
+}
+
+// [Attention] Permute (B, S, H, D) -> (B, H, S, D)
+__global__ void permute_0213_kernel(const float* src, float* dst, int B, int S, int H, int D) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * S * H * D) return;
+    
+    int d = idx % D;
+    int temp = idx / D;
+    int h = temp % H;
+    temp /= H;
+    int s = temp % S;
+    int b = temp / S;
+    
+    int dst_idx = ((b * H + h) * S + s) * D + d;
+    dst[dst_idx] = src[idx];
+}
+
+// [Attention] Causal Mask
+__global__ void causal_mask_kernel(float* scores, int seq_len) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= seq_len * seq_len) return;
+    
+    int c = idx % seq_len;
+    int r = idx / seq_len;
+    
+    if (c > r) scores[idx] = -INFINITY;
+}
+
+// [ShortConv] Add Bias
+__global__ void add_bias_flat_kernel(float* t, const float* bias, int dim) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int d = idx % dim;
+    t[idx] += bias[d];
+}
+
+// [ShortConv] Transpose (0, 1, 2) -> (0, 2, 1)
+__global__ void transpose_021_kernel(const float* src, float* dst, int B, int D1, int D2) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * D1 * D2) return;
+    
+    int d2 = idx % D2;
+    int temp = idx / D2;
+    int d1 = temp % D1;
+    int b = temp / D1;
+    
+    int dst_idx = (b * D2 * D1) + (d2 * D1) + d1;
+    dst[dst_idx] = src[idx];
+}
+
+// [ShortConv] Split and Gate
+__global__ void short_conv_split_gate_kernel(const float* BCx, float* B, float* C, float* gate, float* Bx, 
+                                             int batch, int hidden, int seq) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = batch * hidden * seq;
+    if (idx >= total) return;
+    
+    int s = idx % seq;
+    int temp = idx / seq;
+    int h = temp % hidden;
+    // int b = temp / hidden; // Unused but part of index logic
+    
+    // BCx is (B, 3H, S). B, C, Gate, Bx are (B, H, S)
+    // Strides match logic in CPU version, adapted for flat array
+    // BCx layout: [Batch][3*Hidden][Seq]
+    
+    // Reverse engineer flat index to (b, h, s) for output
+    // idx = b * H * S + h * S + s
+    int b = idx / (hidden * seq);
+    
+    // Offsets in BCx
+    int b_offset = b * 3 * hidden * seq;
+    int idx_B = b_offset + h * seq + s;
+    int idx_C = b_offset + (h + hidden) * seq + s;
+    int idx_G = b_offset + (h + 2*hidden) * seq + s;
+    
+    float val_B = BCx[idx_B];
+    float val_C = BCx[idx_C];
+    float val_G = BCx[idx_G];
+    
+    B[idx] = val_B;
+    C[idx] = val_C;
+    gate[idx] = val_G;
+    Bx[idx] = val_B * val_G; // Element-wise mul
+}
+
+// ============================================================================
+// Kernel Launch Wrappers
+// ============================================================================
+
+void launch_permute_0213(const Tensor& src, Tensor& dst) {
+    int B = src.shape()[0];
+    int S = src.shape()[1];
+    int H = src.shape()[2];
+    int D = src.shape()[3];
+    int total = B * S * H * D;
+    permute_0213_kernel<<<(total + 255)/256, 256>>>(src.data(), dst.data(), B, S, H, D);
+}
+
+void launch_causal_mask(Tensor& scores) {
+    int seq_len = scores.shape()[0];
+    causal_mask_kernel<<<(seq_len * seq_len + 255)/256, 256>>>(scores.data(), seq_len);
+}
+
+void launch_add_bias_flat(Tensor& t, const Tensor& bias) {
+    size_t total = t.size();
+    size_t dim = bias.size();
+    add_bias_flat_kernel<<<(total + 255)/256, 256>>>(t.data(), bias.data(), dim);
+}
+
+void launch_transpose_021(const Tensor& src, Tensor& dst, int d1, int d2) {
+    size_t total = src.size();
+    int batch = total / (d1 * d2);
+    transpose_021_kernel<<<(total + 255)/256, 256>>>(src.data(), dst.data(), batch, d1, d2);
+}
+
+void launch_short_conv_split_gate(const Tensor& BCx, Tensor& B, Tensor& C, Tensor& x_gate, Tensor& Bx) {
+    int batch = B.shape()[0];
+    int hidden = B.shape()[1];
+    int seq = B.shape()[2];
+    int total = batch * hidden * seq;
+    short_conv_split_gate_kernel<<<(total+255)/256, 256>>>(BCx.data(), B.data(), C.data(), x_gate.data(), Bx.data(),
+                                                           batch, hidden, seq);
+}
+
+// ============================================================================
 // Helper Functions for Tensor Parallelism
 // ============================================================================
 
 enum class SliceType {
     NONE,
-    ROW,    // Split along dimension 0 (e.g., Output features for Linear)
-    COLUMN  // Split along dimension 1 (e.g., Input features for Linear)
+    ROW,    // Split along dimension 0
+    COLUMN  // Split along dimension 1
 };
 
-// Helper to load and slice tensor based on rank
 Tensor load_and_slice_tensor(const std::string& name, SliceType slice_type, int rank, int world_size) {
-    // Load full tensor (allocates on GPU)
     Tensor full_tensor = Tensor::load_from_file(name);
     
     if (slice_type == SliceType::NONE || world_size == 1) {
@@ -47,54 +205,32 @@ Tensor load_and_slice_tensor(const std::string& name, SliceType slice_type, int 
     Tensor sliced_tensor(new_shape);
     
     if (dim_to_split == 0) {
-        // Row slicing (contiguous chunks)
         size_t row_size = shape[1]; 
         size_t offset = rank * split_size * row_size;
         size_t count = split_size * row_size;
-        
-        CHECK_CUDA(cudaMemcpy(sliced_tensor.data(), 
-                              full_tensor.data() + offset, 
-                              count * sizeof(float), 
-                              cudaMemcpyDeviceToDevice));
+        CHECK_CUDA(cudaMemcpy(sliced_tensor.data(), full_tensor.data() + offset, count * sizeof(float), cudaMemcpyDeviceToDevice));
     } else {
-        // Column slicing (strided)
-        // Need to use cudaMemcpy2D
-        // Width in bytes is the split size
         size_t height = shape[0];
         size_t width_bytes = split_size * sizeof(float);
         size_t src_pitch = shape[1] * sizeof(float);
         size_t dst_pitch = split_size * sizeof(float);
         size_t src_offset_bytes = rank * split_size * sizeof(float);
-        
-        CHECK_CUDA(cudaMemcpy2D(sliced_tensor.data(), dst_pitch,
-                                (char*)full_tensor.data() + src_offset_bytes, src_pitch,
-                                width_bytes, height,
-                                cudaMemcpyDeviceToDevice));
+        CHECK_CUDA(cudaMemcpy2D(sliced_tensor.data(), dst_pitch, (char*)full_tensor.data() + src_offset_bytes, src_pitch, width_bytes, height, cudaMemcpyDeviceToDevice));
     }
-    
     return sliced_tensor;
 }
 
-// Helper for AllReduce (Sum)
 void tensor_allreduce_sum(Tensor& t, int rank, int world_size) {
     if (world_size == 1) return;
-    
     size_t count = t.size();
-    
-    // GPU -> Host
     std::vector<float> host_buffer(count);
     CHECK_CUDA(cudaMemcpy(host_buffer.data(), t.data(), count * sizeof(float), cudaMemcpyDeviceToHost));
-    
-    // MPI AllReduce (In-place)
     MPI_Allreduce(MPI_IN_PLACE, host_buffer.data(), count, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-    
-    // Host -> GPU
     CHECK_CUDA(cudaMemcpy(t.data(), host_buffer.data(), count * sizeof(float), cudaMemcpyHostToDevice));
 }
 
-
 // ============================================================================
-// Large Block Implementations
+// Class Implementations
 // ============================================================================
 
 // MLP Implementation
@@ -102,50 +238,57 @@ MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::stri
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank_);
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_world_size_);
     
-    // W1 (Up): Output dim split (Column Parallel)
     w1_ = load_and_slice_tensor(w1_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
-    
-    // W3 (Gate): Output dim split (Column Parallel)
     w3_ = load_and_slice_tensor(w3_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
-    
-    // W2 (Down): Input dim split (Row Parallel)
     w2_ = load_and_slice_tensor(w2_file, SliceType::COLUMN, mpi_rank_, mpi_world_size_);
 }
 
 void MLP::forward(const Tensor& x, Tensor& y) {
-    size_t batch = x.size(0);
-    size_t seq_len = x.size(1);
-    size_t hidden_size = x.size(2);
+    size_t num_tokens;
+    size_t hidden_size;
+    
+    if (x.ndim() == 3) {
+        num_tokens = x.size(0) * x.size(1);
+        hidden_size = x.size(2);
+    } else {
+        // 2D case (MoE)
+        num_tokens = x.size(0);
+        hidden_size = x.size(1);
+    }
+    
     size_t intermediate_size_local = w1_.size(0); 
     
-    Tensor x_flat = x.view({batch * seq_len, hidden_size});
+    // Create 2D view for calculation
+    Tensor x_flat = (x.ndim() == 3) ? x.view({num_tokens, hidden_size}) : x;
     
     // 1. Column Parallel Part (W1, W3)
-    Tensor gate({batch * seq_len, intermediate_size_local});
+    Tensor gate({num_tokens, intermediate_size_local});
     tensor_ops::matmul_transposed(x_flat, w1_, gate);
     
-    Tensor gate_silu({batch * seq_len, intermediate_size_local});
+    Tensor gate_silu({num_tokens, intermediate_size_local});
     tensor_ops::silu(gate, gate_silu);
     
-    Tensor up({batch * seq_len, intermediate_size_local});
+    Tensor up({num_tokens, intermediate_size_local});
     tensor_ops::matmul_transposed(x_flat, w3_, up);
     
-    Tensor hidden({batch * seq_len, intermediate_size_local});
+    Tensor hidden({num_tokens, intermediate_size_local});
     tensor_ops::mul(gate_silu, up, hidden);
     
     // 2. Row Parallel Part (W2)
-    Tensor y_flat({batch * seq_len, hidden_size});
+    Tensor y_flat({num_tokens, hidden_size});
     tensor_ops::matmul_transposed(hidden, w2_, y_flat);
     
-    // 3. All Reduce to sum partial results
+    // 3. All Reduce
     tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_);
     
-    // Reshape and assign
-    y_flat.reshape({batch, seq_len, hidden_size});
+    // Reshape output to match input shape
+    // But y might be provided with specific shape or empty.
+    // If x was 3D, y should be 3D. If x was 2D, y should be 2D.
     
     if (y.size() == 0) {
-        y = Tensor({batch, seq_len, hidden_size});
+        y = Tensor(x.shape()); // Allocate same shape as x
     }
+    
     CHECK_CUDA(cudaMemcpy(y.data(), y_flat.data(), y.size() * sizeof(float), cudaMemcpyDeviceToDevice));
 }
 
@@ -154,23 +297,19 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank_);
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_world_size_);
 
-    // Load gate (Router) - Replicated
     std::stringstream ss;
     ss << "layers." << layer_idx << ".feed_forward.gate.weight";
     gate_ = Tensor::load_from_file(ss.str());
     
-    // Load experts
     experts_.reserve(NUM_EXPERTS);
     for (size_t i = 0; i < NUM_EXPERTS; i++) {
         std::stringstream ss_w1, ss_w2, ss_w3;
         ss_w1 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w1.weight";
         ss_w2 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w2.weight";
         ss_w3 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w3.weight";
-        
         experts_.emplace_back(ss_w1.str(), ss_w2.str(), ss_w3.str());
     }
     
-    // Load expert bias if used
     if (USE_EXPERT_BIAS) {
         std::stringstream ss_bias;
         ss_bias << "layers." << layer_idx << ".feed_forward.expert_bias";
@@ -181,12 +320,11 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
 void SparseMoeBlock::route_tokens(const Tensor& router_logits, 
                                    std::vector<int>& top_k_indices,
                                    std::vector<float>& top_k_weights) {
-    // Router logic runs on CPU (mostly) and is replicated.
     size_t num_logits = router_logits.size();
     std::vector<float> logits_host(num_logits);
     CHECK_CUDA(cudaMemcpy(logits_host.data(), router_logits.data(), num_logits * sizeof(float), cudaMemcpyDeviceToHost));
 
-    // [FIX] Load Expert Bias to Host to apply during routing
+    // Load expert bias to host for calculation
     std::vector<float> expert_bias_host;
     if (USE_EXPERT_BIAS && expert_bias_.size() > 0) {
         expert_bias_host.resize(NUM_EXPERTS);
@@ -194,7 +332,6 @@ void SparseMoeBlock::route_tokens(const Tensor& router_logits,
     }
 
     size_t num_tokens = router_logits.size(0);
-    
     top_k_indices.resize(num_tokens * NUM_EXPERTS_PER_TOK);
     top_k_weights.resize(num_tokens * NUM_EXPERTS_PER_TOK);
     
@@ -208,7 +345,7 @@ void SparseMoeBlock::route_tokens(const Tensor& router_logits,
         std::vector<std::pair<float, int>> scores(NUM_EXPERTS);
         for (size_t e = 0; e < NUM_EXPERTS; e++) {
              float score = routing_weights[e];
-             // [FIX] Add bias if enabled
+             // [Accuracy Fix] Add bias to routing score
              if (USE_EXPERT_BIAS && !expert_bias_host.empty()) {
                  score += expert_bias_host[e];
              }
@@ -222,10 +359,7 @@ void SparseMoeBlock::route_tokens(const Tensor& router_logits,
         for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
             int expert_idx = scores[k].second;
             top_k_indices[t * NUM_EXPERTS_PER_TOK + k] = expert_idx;
-            // Original implementation usually uses the *routed* sigmoid value (without bias) for weighting,
-            // or re-normalizes. The bias is for selection.
-            // Python: routing_weights[selected_experts]
-            selected_weights[k] = routing_weights[expert_idx]; 
+            selected_weights[k] = routing_weights[expert_idx];
         }
         
         if (NORM_TOPK_PROB) {
@@ -246,42 +380,99 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
+    size_t num_tokens = batch * seq_len;
     
-    Tensor x_flat = x.view({batch * seq_len, hidden_size});
-    
-    router_logits = Tensor({batch * seq_len, NUM_EXPERTS});
+    Tensor x_flat = x.view({num_tokens, hidden_size});
+    router_logits = Tensor({num_tokens, NUM_EXPERTS});
     tensor_ops::matmul_transposed(x_flat, gate_, router_logits);
     
     std::vector<int> top_k_indices;
     std::vector<float> top_k_weights;
     route_tokens(router_logits, top_k_indices, top_k_weights);
     
-    y = Tensor({batch, seq_len, hidden_size});
-    y.zero(); // GPU zero
+    // [Performance Optimization] Gather-Matmul-Scatter (Batch Execution)
     
-    for (size_t t = 0; t < batch * seq_len; t++) {
+    // 1. Sort tokens by expert
+    std::vector<std::vector<std::pair<int, int>>> expert_map(NUM_EXPERTS);
+    for (size_t t = 0; t < num_tokens; t++) {
         for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            int expert_idx = top_k_indices[t * NUM_EXPERTS_PER_TOK + k];
-            float weight = top_k_weights[t * NUM_EXPERTS_PER_TOK + k];
-            
-            // Extract token
-            Tensor token_in({1, 1, hidden_size});
-            CHECK_CUDA(cudaMemcpy(token_in.data(), x_flat.data() + t * hidden_size, 
-                                  hidden_size * sizeof(float), cudaMemcpyDeviceToDevice));
-            
-            // Expert forward
-            Tensor expert_out({1, 1, hidden_size});
-            experts_[expert_idx].forward(token_in, expert_out);
-            
-            // Apply weight
-            Tensor weighted_out({1, 1, hidden_size});
-            tensor_ops::mul_scalar(expert_out, weight, weighted_out);
-            
-            // Add to Accumulator (view of y at timestep t)
-            Tensor y_view({1, 1, hidden_size}, y.data() + t * hidden_size, false);
-            tensor_ops::add(y_view, weighted_out, y_view);
+            int global_idx = t * NUM_EXPERTS_PER_TOK + k;
+            int expert_idx = top_k_indices[global_idx];
+            expert_map[expert_idx].push_back({(int)t, global_idx});
         }
     }
+
+    std::vector<int> h_map_indices;
+    std::vector<float> h_weights;
+    std::vector<int> expert_offsets;
+    std::vector<int> expert_counts;
+    
+    int current_offset = 0;
+    h_map_indices.reserve(num_tokens * NUM_EXPERTS_PER_TOK);
+    h_weights.reserve(num_tokens * NUM_EXPERTS_PER_TOK);
+    
+    for (size_t e = 0; e < NUM_EXPERTS; e++) {
+        expert_offsets.push_back(current_offset);
+        int count = expert_map[e].size();
+        expert_counts.push_back(count);
+        
+        for (auto& pair : expert_map[e]) {
+            h_map_indices.push_back(pair.first);
+            h_weights.push_back(top_k_weights[pair.second]);
+        }
+        current_offset += count;
+    }
+    
+    int total_assignments = h_map_indices.size();
+    
+    // 2. Prepare GPU Buffers for Gather
+    Tensor sorted_input({(size_t)total_assignments, hidden_size});
+    
+    int* d_map_indices;
+    float* d_weights;
+    CHECK_CUDA(cudaMalloc(&d_map_indices, total_assignments * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&d_weights, total_assignments * sizeof(float)));
+    
+    CHECK_CUDA(cudaMemcpy(d_map_indices, h_map_indices.data(), total_assignments * sizeof(int), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_weights, h_weights.data(), total_assignments * sizeof(float), cudaMemcpyHostToDevice));
+    
+    // 3. Gather
+    int threads = 256;
+    int blocks = (total_assignments * hidden_size + threads - 1) / threads;
+    gather_moe_input_kernel<<<blocks, threads>>>(x_flat.data(), sorted_input.data(), d_map_indices, 
+                                                 total_assignments, hidden_size);
+    
+    // 4. Batch Execution
+    Tensor sorted_output({(size_t)total_assignments, hidden_size});
+    
+    for (size_t e = 0; e < NUM_EXPERTS; e++) {
+        int count = expert_counts[e];
+        if (count == 0) continue;
+        
+        int offset = expert_offsets[e];
+        
+        // Create views using constructor without copy
+        Tensor expert_in_view({(size_t)count, hidden_size}, 
+                              sorted_input.data() + offset * hidden_size, 
+                              false); 
+                              
+        Tensor expert_out_view({(size_t)count, hidden_size}, 
+                               sorted_output.data() + offset * hidden_size, 
+                               false);
+        
+        experts_[e].forward(expert_in_view, expert_out_view);
+    }
+    
+    // 5. Scatter (Accumulate)
+    y = Tensor({batch, seq_len, hidden_size});
+    y.zero(); 
+    
+    scatter_moe_output_kernel<<<blocks, threads>>>(sorted_output.data(), y.data(), 
+                                                   d_map_indices, d_weights,
+                                                   total_assignments, hidden_size);
+    
+    CHECK_CUDA(cudaFree(d_map_indices));
+    CHECK_CUDA(cudaFree(d_weights));
 }
 
 // Attention Implementation
@@ -297,7 +488,6 @@ Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
     ss_q_ln << "layers." << layer_idx << ".self_attn.q_layernorm.weight";
     ss_k_ln << "layers." << layer_idx << ".self_attn.k_layernorm.weight";
     
-    // TP: Q/K/V (Col Parallel), O (Row Parallel)
     q_proj_ = load_and_slice_tensor(ss_q.str(), SliceType::ROW, mpi_rank_, mpi_world_size_);
     k_proj_ = load_and_slice_tensor(ss_k.str(), SliceType::ROW, mpi_rank_, mpi_world_size_);
     v_proj_ = load_and_slice_tensor(ss_v.str(), SliceType::ROW, mpi_rank_, mpi_world_size_);
@@ -306,10 +496,6 @@ Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
     q_layernorm_ = std::make_unique<RMSNorm>(ss_q_ln.str());
     k_layernorm_ = std::make_unique<RMSNorm>(ss_k_ln.str());
 }
-
-// Declare local kernels
-extern void launch_permute_0213(const Tensor& src, Tensor& dst);
-extern void launch_causal_mask(Tensor& scores);
 
 void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                        const Tensor* attention_mask, Tensor& output) {
@@ -322,7 +508,6 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
-    // 1. Projection (Column Parallel)
     Tensor q_proj_out({batch * seq_len, local_num_q_heads * HEAD_DIM});
     Tensor k_proj_out({batch * seq_len, local_num_kv_heads * HEAD_DIM});
     Tensor v_proj_out({batch * seq_len, local_num_kv_heads * HEAD_DIM});
@@ -331,7 +516,6 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     tensor_ops::matmul_transposed(x_flat, k_proj_, k_proj_out);
     tensor_ops::matmul_transposed(x_flat, v_proj_, v_proj_out);
     
-    // 2. Reshape for Norm & RoPE
     Tensor q_reshaped({batch, seq_len, local_num_q_heads, HEAD_DIM});
     Tensor k_reshaped({batch, seq_len, local_num_kv_heads, HEAD_DIM});
     Tensor v_reshaped({batch, seq_len, local_num_kv_heads, HEAD_DIM});
@@ -340,7 +524,6 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     CHECK_CUDA(cudaMemcpy(k_reshaped.data(), k_proj_out.data(), k_reshaped.size() * sizeof(float), cudaMemcpyDeviceToDevice));
     CHECK_CUDA(cudaMemcpy(v_reshaped.data(), v_proj_out.data(), v_reshaped.size() * sizeof(float), cudaMemcpyDeviceToDevice));
     
-    // Norm
     Tensor q_normed({batch, seq_len, local_num_q_heads, HEAD_DIM});
     Tensor k_normed({batch, seq_len, local_num_kv_heads, HEAD_DIM});
     q_layernorm_->forward(q_reshaped, q_normed);
@@ -361,7 +544,6 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     tensor_ops::repeat_kv(k, NUM_KEY_VALUE_GROUPS, k_repeated);
     tensor_ops::repeat_kv(v, NUM_KEY_VALUE_GROUPS, v_repeated);
     
-    // Attention Score & Softmax
     float scale = 1.0f / std::sqrt((float)HEAD_DIM);
     Tensor attn_output({batch, local_num_q_heads, seq_len, HEAD_DIM});
     
@@ -389,16 +571,12 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     launch_permute_0213(attn_output, attn_permuted);
     
     Tensor attn_flat = attn_permuted.view({batch * seq_len, local_num_q_heads * HEAD_DIM});
-    
-    // 3. Output Projection (Row Parallel)
     Tensor output_flat({batch * seq_len, hidden_size});
     tensor_ops::matmul_transposed(attn_flat, o_proj_, output_flat);
     
-    // 4. AllReduce
     tensor_allreduce_sum(output_flat, mpi_rank_, mpi_world_size_);
     
     output_flat.reshape({batch, seq_len, hidden_size});
-    
     if (output.size() == 0) output = Tensor({batch, seq_len, hidden_size});
     CHECK_CUDA(cudaMemcpy(output.data(), output_flat.data(), output.size() * sizeof(float), cudaMemcpyDeviceToDevice));
 }
@@ -427,11 +605,6 @@ ShortConv::ShortConv(int layer_idx) : layer_idx_(layer_idx) {
         if (g_model_loader->has_tensor(ss_b3.str())) out_proj_bias_ = Tensor::load_from_file(ss_b3.str());
     }
 }
-
-// Declare local kernels for ShortConv
-extern void launch_add_bias_flat(Tensor& t, const Tensor& bias);
-extern void launch_transpose_021(const Tensor& src, Tensor& dst, int d1, int d2);
-extern void launch_short_conv_split_gate(const Tensor& BCx, Tensor& B, Tensor& C, Tensor& x_gate, Tensor& Bx);
 
 void ShortConv::forward(const Tensor& x, Tensor& y) {
     size_t batch = x.size(0);
@@ -472,120 +645,6 @@ void ShortConv::forward(const Tensor& x, Tensor& y) {
     y_flat.reshape({batch, seq_len, hidden_size});
     if (y.size() == 0) y = Tensor({batch, seq_len, hidden_size});
     CHECK_CUDA(cudaMemcpy(y.data(), y_flat.data(), y.size() * sizeof(float), cudaMemcpyDeviceToDevice));
-}
-
-
-// ============================================================================
-// Local CUDA Kernels (Implementation)
-// ============================================================================
-
-__global__ void permute_0213_kernel(const float* src, float* dst, int B, int S, int H, int D) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * S * H * D) return;
-    
-    int d = idx % D;
-    int temp = idx / D;
-    int h = temp % H;
-    temp /= H;
-    int s = temp % S;
-    int b = temp / S;
-    
-    int dst_idx = ((b * H + h) * S + s) * D + d;
-    dst[dst_idx] = src[idx];
-}
-
-void launch_permute_0213(const Tensor& src, Tensor& dst) {
-    int B = src.shape()[0];
-    int S = src.shape()[1];
-    int H = src.shape()[2];
-    int D = src.shape()[3];
-    int total = B * S * H * D;
-    permute_0213_kernel<<<(total + 255)/256, 256>>>(src.data(), dst.data(), B, S, H, D);
-}
-
-__global__ void causal_mask_kernel(float* scores, int seq_len) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= seq_len * seq_len) return;
-    
-    int c = idx % seq_len;
-    int r = idx / seq_len;
-    
-    if (c > r) scores[idx] = -INFINITY;
-}
-
-void launch_causal_mask(Tensor& scores) {
-    int seq_len = scores.shape()[0];
-    causal_mask_kernel<<<(seq_len * seq_len + 255)/256, 256>>>(scores.data(), seq_len);
-}
-
-__global__ void add_bias_flat_kernel(float* t, const float* bias, int dim) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    // Assume t is flattened (N, dim), grid covers total elements
-    int d = idx % dim;
-    t[idx] += bias[d];
-}
-
-void launch_add_bias_flat(Tensor& t, const Tensor& bias) {
-    size_t total = t.size();
-    size_t dim = bias.size();
-    add_bias_flat_kernel<<<(total + 255)/256, 256>>>(t.data(), bias.data(), dim);
-}
-
-__global__ void transpose_021_kernel(const float* src, float* dst, int B, int D1, int D2) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * D1 * D2) return;
-    
-    int d2 = idx % D2;
-    int temp = idx / D2;
-    int d1 = temp % D1;
-    int b = temp / D1;
-    
-    int dst_idx = (b * D2 * D1) + (d2 * D1) + d1;
-    dst[dst_idx] = src[idx];
-}
-
-void launch_transpose_021(const Tensor& src, Tensor& dst, int d1, int d2) {
-    size_t total = src.size();
-    int batch = total / (d1 * d2);
-    transpose_021_kernel<<<(total + 255)/256, 256>>>(src.data(), dst.data(), batch, d1, d2);
-}
-
-__global__ void short_conv_split_gate_kernel(const float* BCx, float* B, float* C, float* gate, float* Bx, 
-                                             int batch, int hidden, int seq) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = batch * hidden * seq;
-    if (idx >= total) return;
-    
-    int s = idx % seq;
-    int temp = idx / seq;
-    int h = temp % hidden;
-    int b = temp / hidden;
-    
-    // BCx is (B, 3H, S).
-    int b_offset = b * 3 * hidden * seq;
-    
-    int idx_B = b_offset + h * seq + s;
-    int idx_C = b_offset + (h + hidden) * seq + s;
-    int idx_G = b_offset + (h + 2*hidden) * seq + s;
-    
-    float val_B = BCx[idx_B];
-    float val_C = BCx[idx_C];
-    float val_G = BCx[idx_G];
-    float val_Bx = val_B * val_G; 
-    
-    B[idx] = val_B;
-    C[idx] = val_C;
-    gate[idx] = val_G;
-    Bx[idx] = val_Bx;
-}
-
-void launch_short_conv_split_gate(const Tensor& BCx, Tensor& B, Tensor& C, Tensor& x_gate, Tensor& Bx) {
-    int batch = B.shape()[0];
-    int hidden = B.shape()[1];
-    int seq = B.shape()[2];
-    int total = batch * hidden * seq;
-    short_conv_split_gate_kernel<<<(total+255)/256, 256>>>(BCx.data(), B.data(), C.data(), x_gate.data(), Bx.data(),
-                                                           batch, hidden, seq);
 }
 
 // ============================================================================
