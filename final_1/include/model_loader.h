@@ -4,6 +4,7 @@
 #include <string>
 #include <unordered_map>
 #include <memory>
+#include <vector>
 #include <fstream>
 
 // Model loader for single binary file format
@@ -13,6 +14,8 @@ public:
     ~ModelLoader();
     
     // Load a tensor by name
+    // [Note] In TP implementation, this loads the FULL tensor to GPU.
+    // Slicing is handled by load_and_slice_tensor in model.cu to keep loader simple.
     Tensor load_tensor(const std::string& name);
     
     // Check if tensor exists

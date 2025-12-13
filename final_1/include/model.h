@@ -35,6 +35,10 @@ private:
     
     // RoPE
     std::unique_ptr<RotaryEmbedding> rotary_emb_;
+
+    // [TP 추가] MPI Rank information for Tensor Parallelism
+    int mpi_rank_;
+    int mpi_world_size_;
     
     // Helper functions
     void load_embeddings();

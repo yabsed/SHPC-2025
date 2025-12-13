@@ -37,6 +37,10 @@ private:
     Tensor w1_;  // up projection
     Tensor w3_;  // gate projection
     Tensor w2_;  // down projection
+    
+    // [TP 추가] Tensor Parallelism 상태
+    int mpi_rank_;
+    int mpi_world_size_;
 };
 
 // Sparse MoE Block
@@ -49,6 +53,10 @@ private:
     Tensor gate_;  // router
     std::vector<MLP> experts_;
     Tensor expert_bias_;  // optional
+    
+    // [TP 추가]
+    int mpi_rank_;
+    int mpi_world_size_;
     
     void route_tokens(const Tensor& router_logits, std::vector<int>& top_k_indices,
                      std::vector<float>& top_k_weights);
@@ -69,6 +77,10 @@ private:
     std::unique_ptr<RMSNorm> q_layernorm_;
     std::unique_ptr<RMSNorm> k_layernorm_;
     int layer_idx_;
+    
+    // [TP 추가]
+    int mpi_rank_;
+    int mpi_world_size_;
 };
 
 // Short Convolution (Mamba-style)
@@ -85,6 +97,10 @@ private:
     Tensor out_proj_weight_;
     Tensor out_proj_bias_;
     int layer_idx_;
+    
+    // [TP 추가] ShortConv는 보통 TP를 안하거나 복제하지만, 구조상 추가해둠
+    int mpi_rank_;
+    int mpi_world_size_;
 };
 
 // Decoder Layer

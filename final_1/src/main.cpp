@@ -96,6 +96,9 @@ int main(int argc, char* argv[]) {
     MPI_Init(&argc, &argv);
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+    
+    // [GPU Setup] Assign GPU to MPI Rank
+    CHECK_CUDA(cudaSetDevice(mpi_rank));
 
     parse_args(argc, argv);
     
@@ -108,16 +111,17 @@ int main(int argc, char* argv[]) {
     // INITIALIZATION                                                 //
     ////////////////////////////////////////////////////////////////////
 
-    int *inputs = nullptr;
-    float *outputs = nullptr;
+    // Host buffers (only allocated on Rank 0 for I/O)
+    int *inputs_host = nullptr;
+    float *outputs_host = nullptr;
+    
     int32_t total_samples = 0;
     int32_t seq_length = 0;
 
-    /* Only MPI process rank 0 has the inputs and outputs */
     if (mpi_rank == 0) fprintf(stdout, "Initializing inputs and outputs...");
     
+    // 1. Read Inputs (Rank 0 only)
     if (mpi_rank == 0) {
-        // Read input file to get dimensions and data
         std::ifstream infile(input_file, std::ios::binary);
         if (!infile) {
             fprintf(stderr, "Failed to open input file: %s\n", input_file.c_str());
@@ -134,44 +138,51 @@ int main(int argc, char* argv[]) {
         fprintf(stdout, "  Processing samples: %d\n", num_samples);
         fprintf(stdout, "\n");
 
-        // Allocate pinned memory for inputs
-        CHECK_CUDA(cudaMallocHost(&inputs, num_samples * seq_length * sizeof(int)));
+        CHECK_CUDA(cudaMallocHost(&inputs_host, num_samples * seq_length * sizeof(int)));
         
-        // Read all input samples into buffer
         for (int i = 0; i < num_samples; i++) {
             std::vector<int32_t> temp_input(seq_length);
             infile.read(reinterpret_cast<char*>(temp_input.data()), seq_length * sizeof(int32_t));
-            
-            if (!infile && i < num_samples - 1) {
-                fprintf(stderr, "Warning: Could only read %d samples\n", i);
-                break;
-            }
-            
-            // Copy to pinned memory buffer
             for (int j = 0; j < seq_length; j++) {
-                inputs[i * seq_length + j] = static_cast<int>(temp_input[j]);
+                inputs_host[i * seq_length + j] = static_cast<int>(temp_input[j]);
             }
         }
-        
         infile.close();
 
-        // Allocate pinned memory for outputs
-        CHECK_CUDA(cudaMallocHost(&outputs, num_samples * VOCAB_SIZE * sizeof(float)));
+        CHECK_CUDA(cudaMallocHost(&outputs_host, num_samples * VOCAB_SIZE * sizeof(float)));
     }
+    
+    // 2. Broadcast Input Metadata
+    MPI_Bcast(&seq_length, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    
+    // 3. Broadcast Input Data (To all ranks)
+    // All ranks need the full input to replicate processing or slice if needed.
+    // In our TP design, input is replicated.
+    std::vector<int> inputs_buffer;
+    if (mpi_rank != 0) {
+        inputs_buffer.resize(num_samples * seq_length);
+    }
+    
+    int* inputs_ptr = (mpi_rank == 0) ? inputs_host : inputs_buffer.data();
+    MPI_Bcast(inputs_ptr, num_samples * seq_length, MPI_INT, 0, MPI_COMM_WORLD);
 
-    // Load model
+    // Load model (Each rank loads its slice)
     if (mpi_rank == 0) fprintf(stdout, "Loading model from %s...", model_file.c_str());
+    
+    // Ensure all ranks are ready to load
+    MPI_Barrier(MPI_COMM_WORLD);
     LFM2Model model(model_file);
 
     /* Warm-up */
-    if (run_warmup && mpi_rank == 0) {
-        fprintf(stdout, "Warming up...");
-        std::vector<int> warmup_input(inputs, inputs + seq_length);
+    if (run_warmup) {
+        if (mpi_rank == 0) fprintf(stdout, "Warming up...");
+        std::vector<int> warmup_input(inputs_ptr, inputs_ptr + seq_length);
         Tensor warmup_logits;
+        // All ranks participate in forward
         for (int i = 0; i < 3; i++) {
             model.forward(warmup_input, warmup_logits);
         }
-        fprintf(stdout, "Done!\n\n");
+        if (mpi_rank == 0) fprintf(stdout, "Done!\n\n");
     }
 
     ////////////////////////////////////////////////////////////////////
@@ -185,38 +196,34 @@ int main(int argc, char* argv[]) {
         fflush(stdout);
     }
 
-    for (size_t i = 0; i < 4; i++) {
-        CHECK_CUDA(cudaSetDevice(i));
-        CHECK_CUDA(cudaDeviceSynchronize());
-    }
-    CHECK_CUDA(cudaSetDevice(0));
+    CHECK_CUDA(cudaDeviceSynchronize());
     MPI_Barrier(MPI_COMM_WORLD);
 
     if (mpi_rank == 0) st = get_time();
 
     /* Call the main computation */
-    if (mpi_rank == 0) {
-        for (int sample_idx = 0; sample_idx < num_samples; sample_idx++) {
-            // Get input for this sample
-            std::vector<int> input_ids_vec(inputs + sample_idx * seq_length, 
-                                          inputs + (sample_idx + 1) * seq_length);
-            
-            // Run forward pass
-            Tensor logits;
-            model.forward(input_ids_vec, logits);
-            
-            // Copy logits to output buffer
-            for (size_t i = 0; i < VOCAB_SIZE; i++) {
-                outputs[sample_idx * VOCAB_SIZE + i] = logits.at(0, i);
-            }
+    // All ranks loop through all samples
+    for (int sample_idx = 0; sample_idx < num_samples; sample_idx++) {
+        // Get input for this sample
+        std::vector<int> input_ids_vec(inputs_ptr + sample_idx * seq_length, 
+                                      inputs_ptr + (sample_idx + 1) * seq_length);
+        
+        // Run forward pass (Cooperative TP)
+        Tensor logits;
+        model.forward(input_ids_vec, logits);
+        
+        // Copy results (Rank 0 only)
+        if (mpi_rank == 0) {
+            // logits is on GPU. Copy to Host pinned memory.
+            // logits shape: (1, VOCAB_SIZE)
+            CHECK_CUDA(cudaMemcpy(outputs_host + sample_idx * VOCAB_SIZE, 
+                                  logits.data(), 
+                                  VOCAB_SIZE * sizeof(float), 
+                                  cudaMemcpyDeviceToHost));
         }
     }
 
-    for (size_t i = 0; i < 4; i++) {
-        CHECK_CUDA(cudaSetDevice(i));
-        CHECK_CUDA(cudaDeviceSynchronize());
-    }
-    CHECK_CUDA(cudaSetDevice(0));
+    CHECK_CUDA(cudaDeviceSynchronize());
     MPI_Barrier(MPI_COMM_WORLD);
 
     if (mpi_rank == 0) {
@@ -238,7 +245,7 @@ int main(int argc, char* argv[]) {
         std::ofstream outfile(output_file, std::ios::binary);
         write_int32(outfile, num_samples);
         write_int32(outfile, VOCAB_SIZE);
-        outfile.write(reinterpret_cast<const char*>(outputs), num_samples * VOCAB_SIZE * sizeof(float));
+        outfile.write(reinterpret_cast<const char*>(outputs_host), num_samples * VOCAB_SIZE * sizeof(float));
         outfile.close();
         fprintf(stdout, "Done!\n");
 
@@ -342,8 +349,8 @@ int main(int argc, char* argv[]) {
         }
 
         // Free pinned memory
-        CHECK_CUDA(cudaFreeHost(inputs));
-        CHECK_CUDA(cudaFreeHost(outputs));
+        CHECK_CUDA(cudaFreeHost(inputs_host));
+        CHECK_CUDA(cudaFreeHost(outputs_host));
     }
 
     /* MPI Finalization */

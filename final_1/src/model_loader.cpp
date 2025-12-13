@@ -1,6 +1,8 @@
 #include "model_loader.h"
 #include <stdexcept>
 #include <iostream>
+#include <vector>
+#include <cuda_runtime.h> // For cudaMemcpy
 
 ModelLoader::ModelLoader(const std::string& model_file) : model_file_(model_file) {
     load_index();
@@ -63,7 +65,7 @@ Tensor ModelLoader::load_tensor(const std::string& name) {
     
     const TensorInfo& info = it->second;
     
-    // Create tensor with shape
+    // Create tensor with shape (Allocates memory on GPU due to Tensor class changes)
     Tensor tensor(info.shape);
     
     // Open file and seek to tensor data
@@ -73,7 +75,20 @@ Tensor ModelLoader::load_tensor(const std::string& name) {
     }
     
     file.seekg(info.offset);
-    file.read(reinterpret_cast<char*>(tensor.data()), info.size);
+    
+    // [Modified] Read data into temporary Host buffer first
+    // info.size is in bytes. Tensor is float.
+    size_t num_floats = info.size / sizeof(float);
+    std::vector<float> host_buffer(num_floats);
+    
+    file.read(reinterpret_cast<char*>(host_buffer.data()), info.size);
+    
+    // [Modified] Copy from Host buffer to GPU memory
+    // tensor.data() returns a device pointer.
+    cudaError_t status = cudaMemcpy(tensor.data(), host_buffer.data(), info.size, cudaMemcpyHostToDevice);
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("CUDA memcpy failed for tensor ") + name + ": " + cudaGetErrorString(status));
+    }
     
     file.close();
     

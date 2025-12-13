@@ -5,6 +5,8 @@
 #include <iostream>
 #include <algorithm>
 #include <numeric>
+#include <vector>
+#include <cuda_runtime.h> // CUDA Runtime Header 추가
 #include "model_loader.h"
 
 // Global model loader is declared in model.h
@@ -27,8 +29,10 @@ Tensor::Tensor(const std::vector<size_t>& shape, float* data, bool copy)
     size_ = compute_size();
     if (copy) {
         allocate();
-        std::memcpy(data_, data, size_ * sizeof(float));
+        // [GPU 수정] CPU 포인터(data)에서 GPU 메모리(data_)로 복사
+        CHECK_CUDA(cudaMemcpy(data_, data, size_ * sizeof(float), cudaMemcpyHostToDevice));
     } else {
+        // copy가 false인 경우, 외부에서 주입된 포인터가 이미 GPU 포인터라고 가정합니다.
         data_ = data;
     }
 }
@@ -42,7 +46,8 @@ Tensor::Tensor(const Tensor& other)
     : shape_(other.shape_), size_(other.size_), owns_data_(true) {
     if (other.size_ > 0) {
         allocate();
-        std::memcpy(data_, other.data_, size_ * sizeof(float));
+        // [GPU 수정] Device to Device 복사
+        CHECK_CUDA(cudaMemcpy(data_, other.data_, size_ * sizeof(float), cudaMemcpyDeviceToDevice));
     }
 }
 
@@ -55,7 +60,8 @@ Tensor& Tensor::operator=(const Tensor& other) {
         owns_data_ = true;
         if (other.size_ > 0) {
             allocate();
-            std::memcpy(data_, other.data_, size_ * sizeof(float));
+            // [GPU 수정] Device to Device 복사
+            CHECK_CUDA(cudaMemcpy(data_, other.data_, size_ * sizeof(float), cudaMemcpyDeviceToDevice));
         }
     }
     return *this;
@@ -88,13 +94,15 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
 
 void Tensor::allocate() {
     if (size_ > 0) {
-        data_ = new float[size_];
+        // [GPU 수정] cudaMalloc 사용
+        CHECK_CUDA(cudaMalloc(&data_, size_ * sizeof(float)));
     }
 }
 
 void Tensor::deallocate() {
     if (owns_data_ && data_ != nullptr) {
-        delete[] data_;
+        // [GPU 수정] cudaFree 사용
+        CHECK_CUDA(cudaFree(data_));
         data_ = nullptr;
     }
 }
@@ -121,6 +129,9 @@ size_t Tensor::compute_stride(int dim) const {
 }
 
 // Element access
+// [주의] GPU 메모리로 변경되었으므로, CPU 코드에서 아래 at() 함수들을 통해
+// 데이터를 읽거나 쓰려고 하면 Segmentation Fault가 발생합니다.
+// 이 함수들은 커널 런칭 시 포인터 연산용으로만 사용되거나, Device 코드 내에서만 유효합니다.
 float& Tensor::at(size_t i) {
     return data_[i];
 }
@@ -183,8 +194,6 @@ Tensor Tensor::load_from_file(const std::string& filename, ModelLoader* loader) 
     
     // Otherwise, if global model loader is available, use it
     if (g_model_loader) {
-        // The filename is the tensor name (e.g., "embed_tokens.weight")
-        // No need to strip anything if properly passed
         return g_model_loader->load_tensor(filename);
     }
     
@@ -206,11 +215,14 @@ Tensor Tensor::load_from_file(const std::string& filename, ModelLoader* loader) 
         shape[i] = dim;
     }
     
-    // Create tensor
+    // Create tensor (Allocates on GPU)
     Tensor tensor(shape);
     
-    // Read data
-    file.read(reinterpret_cast<char*>(tensor.data()), tensor.size() * sizeof(float));
+    // [GPU 수정] Host 임시 버퍼에 읽은 후 GPU로 복사
+    std::vector<float> temp_host_data(tensor.size());
+    file.read(reinterpret_cast<char*>(temp_host_data.data()), tensor.size() * sizeof(float));
+    
+    CHECK_CUDA(cudaMemcpy(tensor.data(), temp_host_data.data(), tensor.size() * sizeof(float), cudaMemcpyHostToDevice));
     
     file.close();
     return tensor;
@@ -232,30 +244,36 @@ void Tensor::save_to_file(const std::string& filename) const {
         file.write(reinterpret_cast<const char*>(&dim32), sizeof(uint32_t));
     }
     
-    // Write data
-    file.write(reinterpret_cast<const char*>(data_), size_ * sizeof(float));
+    // [GPU 수정] GPU 데이터를 Host 임시 버퍼로 복사 후 쓰기
+    std::vector<float> temp_host_data(size_);
+    CHECK_CUDA(cudaMemcpy(temp_host_data.data(), data_, size_ * sizeof(float), cudaMemcpyDeviceToHost));
+    
+    file.write(reinterpret_cast<const char*>(temp_host_data.data()), size_ * sizeof(float));
     
     file.close();
 }
 
 // Tensor operations
 Tensor Tensor::copy() const {
+    // Constructor handles Deep Copy via cudaMemcpy (DeviceToDevice)
     return Tensor(shape_, data_, true);
 }
 
 void Tensor::fill(float value) {
-    std::fill(data_, data_ + size_, value);
+    // [GPU 수정] Host에서 채워서 복사 (간단한 구현, 커널 없이 처리)
+    if (data_ != nullptr && size_ > 0) {
+        std::vector<float> temp(size_, value);
+        CHECK_CUDA(cudaMemcpy(data_, temp.data(), size_ * sizeof(float), cudaMemcpyHostToDevice));
+    }
 }
 
 void Tensor::zero() {
     if (data_ != nullptr && size_ > 0) {
-        std::memset(data_, 0, size_ * sizeof(float));
+        // [GPU 수정] cudaMemset 사용
+        CHECK_CUDA(cudaMemset(data_, 0, size_ * sizeof(float)));
     }
 }
 
 void Tensor::ones() {
-    if (data_ != nullptr && size_ > 0) {
-        std::fill(data_, data_ + size_, 1.0f);
-    }
+    fill(1.0f);
 }
-
