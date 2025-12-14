@@ -227,30 +227,215 @@ __global__ void causal_mask_kernel(float* scores, int seq_len) {
 
 // Simple batched Q @ K^T kernel - each thread computes one element
 // Q, K: (batch * num_heads, seq_len, head_dim)
-// scores: (batch * num_heads, seq_len, seq_len)
-__global__ void batched_qk_kernel(const float* __restrict__ Q,
-                                  const float* __restrict__ K,
-                                  float* __restrict__ scores,
-                                  int batch_heads, int seq_len, int head_dim,
-                                  float scale) {
-    int bh = blockIdx.z;
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    if (bh >= batch_heads || row >= seq_len || col >= seq_len) return;
-    
-    const float* q_ptr = Q + (size_t)bh * seq_len * head_dim + (size_t)row * head_dim;
-    const float* k_ptr = K + (size_t)bh * seq_len * head_dim + (size_t)col * head_dim;
-    
-    float sum = 0.0f;
-    for (int d = 0; d < head_dim; d++) {
-        sum += q_ptr[d] * k_ptr[d];
+#define CEIL_DIV(x, y) (((x) + (y) - 1) / (y))
+#define FETCH_FLOAT4(pointer) (reinterpret_cast<const float4*>(&(pointer))[0])
+#define STORE_FLOAT4(pointer, value) (reinterpret_cast<float4*>(&(pointer))[0] = value)
+
+// Optimized Batched QK Kernel (Q * K^T)
+// Q: (B*H, S, D)
+// K: (B*H, S, D)
+// Scores: (B*H, S, S)
+// M = S, N = S, K = D
+// Block: 128x128 output tile. Thread: 8x8.
+// BK = 16.
+__global__ __launch_bounds__(256)
+void batched_qk_kernel(const float* __restrict__ Q,
+                       const float* __restrict__ K,
+                       float* __restrict__ scores,
+                       int batch_heads, int seq_len, int head_dim,
+                       float scale) {
+    // Constants
+    const int BM = 128;
+    const int BN = 128;
+    const int BK = 16;
+    const int TM = 8;
+    const int TN = 8;
+
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    int bz = blockIdx.z; // Batch index
+
+    // Offset pointers for the current batch
+    int q_offset = bz * seq_len * head_dim;
+    int k_offset = bz * seq_len * head_dim;
+    int s_offset = bz * seq_len * seq_len;
+
+    const float* A = Q + q_offset;
+    const float* B = K + k_offset;
+    float* C = scores + s_offset;
+
+    int M = seq_len;
+    int N = seq_len;
+    int K_dim = head_dim;
+
+    // Shared memory
+    __shared__ float As[2][BK][BM];
+    __shared__ float Bs[2][BK][BN];
+
+    // Registers
+    float accum[TM][TN] = {0.0f};
+
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int A_row_base = by * BM;
+    int B_row_base = bx * BN;
+
+    int write_idx = 0;
+    int read_idx = 0;
+
+    // Vectorized loading indices
+    int t_row = tid / 2;       // 0..127
+    int t_col = (tid % 2) * 8; // 0 or 8
+
+    // Load first tile
+    {
+        // Load A (Q)
+        int row = t_row;
+        int col = t_col;
+        int g_r = A_row_base + row;
+        int g_c = col;
+
+        if (g_r < M && g_c < K_dim) {
+             if (g_c + 4 <= K_dim) {
+                float4 v1 = FETCH_FLOAT4(A[g_r * K_dim + g_c]);
+                float4 v2 = FETCH_FLOAT4(A[g_r * K_dim + g_c + 4]);
+                As[0][col + 0][row] = v1.x; As[0][col + 1][row] = v1.y;
+                As[0][col + 2][row] = v1.z; As[0][col + 3][row] = v1.w;
+                As[0][col + 4][row] = v2.x; As[0][col + 5][row] = v2.y;
+                As[0][col + 6][row] = v2.z; As[0][col + 7][row] = v2.w;
+             } else {
+                 for (int i = 0; i < 8; ++i) {
+                     if (g_c + i < K_dim) As[0][col + i][row] = A[g_r * K_dim + g_c + i];
+                     else As[0][col + i][row] = 0.0f;
+                 }
+             }
+        } else {
+            for (int i = 0; i < 8; ++i) As[0][col + i][row] = 0.0f;
+        }
+
+        // Load B (K)
+        int g_n = B_row_base + row;
+        int g_k = col;
+
+        if (g_n < N && g_k < K_dim) {
+            if (g_k + 4 <= K_dim) {
+                float4 v1 = FETCH_FLOAT4(B[g_n * K_dim + g_k]);
+                float4 v2 = FETCH_FLOAT4(B[g_n * K_dim + g_k + 4]);
+                Bs[0][col + 0][row] = v1.x; Bs[0][col + 1][row] = v1.y;
+                Bs[0][col + 2][row] = v1.z; Bs[0][col + 3][row] = v1.w;
+                Bs[0][col + 4][row] = v2.x; Bs[0][col + 5][row] = v2.y;
+                Bs[0][col + 6][row] = v2.z; Bs[0][col + 7][row] = v2.w;
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    if (g_k + i < K_dim) Bs[0][col + i][row] = B[g_n * K_dim + g_k + i];
+                    else Bs[0][col + i][row] = 0.0f;
+                }
+            }
+        } else {
+            for (int i = 0; i < 8; ++i) Bs[0][col + i][row] = 0.0f;
+        }
     }
-    
-    sum *= scale;
-    if (col > row) sum = -INFINITY;
-    
-    scores[(size_t)bh * seq_len * seq_len + (size_t)row * seq_len + col] = sum;
+
+    __syncthreads();
+
+    for (int k = BK; k < K_dim; k += BK) {
+        write_idx = 1 - read_idx;
+
+        // Compute
+        #pragma unroll
+        for (int kk = 0; kk < BK; ++kk) {
+            #pragma unroll
+            for (int r = 0; r < TM; ++r) {
+                #pragma unroll
+                for (int c = 0; c < TN; ++c) {
+                    accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
+                                   Bs[read_idx][kk][threadIdx.x * TN + c];
+                }
+            }
+        }
+
+        // Load next tile
+        {
+            // Load A
+            int row = t_row;
+            int col = t_col;
+            int g_r = A_row_base + row;
+            int g_c = k + col;
+
+            if (g_r < M && g_c < K_dim) {
+                if (g_c + 4 <= K_dim) {
+                    float4 v1 = FETCH_FLOAT4(A[g_r * K_dim + g_c]);
+                    float4 v2 = FETCH_FLOAT4(A[g_r * K_dim + g_c + 4]);
+                    As[write_idx][col + 0][row] = v1.x; As[write_idx][col + 1][row] = v1.y;
+                    As[write_idx][col + 2][row] = v1.z; As[write_idx][col + 3][row] = v1.w;
+                    As[write_idx][col + 4][row] = v2.x; As[write_idx][col + 5][row] = v2.y;
+                    As[write_idx][col + 6][row] = v2.z; As[write_idx][col + 7][row] = v2.w;
+                } else {
+                    for (int i = 0; i < 8; ++i) {
+                        if (g_c + i < K_dim) As[write_idx][col + i][row] = A[g_r * K_dim + g_c + i];
+                        else As[write_idx][col + i][row] = 0.0f;
+                    }
+                }
+            } else {
+                for (int i = 0; i < 8; ++i) As[write_idx][col + i][row] = 0.0f;
+            }
+
+            // Load B
+            int g_n = B_row_base + row;
+            int g_k = k + col;
+
+            if (g_n < N && g_k < K_dim) {
+                if (g_k + 4 <= K_dim) {
+                    float4 v1 = FETCH_FLOAT4(B[g_n * K_dim + g_k]);
+                    float4 v2 = FETCH_FLOAT4(B[g_n * K_dim + g_k + 4]);
+                    Bs[write_idx][col + 0][row] = v1.x; Bs[write_idx][col + 1][row] = v1.y;
+                    Bs[write_idx][col + 2][row] = v1.z; Bs[write_idx][col + 3][row] = v1.w;
+                    Bs[write_idx][col + 4][row] = v2.x; Bs[write_idx][col + 5][row] = v2.y;
+                    Bs[write_idx][col + 6][row] = v2.z; Bs[write_idx][col + 7][row] = v2.w;
+                } else {
+                    for (int i = 0; i < 8; ++i) {
+                        if (g_k + i < K_dim) Bs[write_idx][col + i][row] = B[g_n * K_dim + g_k + i];
+                        else Bs[write_idx][col + i][row] = 0.0f;
+                    }
+                }
+            } else {
+                for (int i = 0; i < 8; ++i) Bs[write_idx][col + i][row] = 0.0f;
+            }
+        }
+
+        __syncthreads();
+        read_idx = write_idx;
+    }
+
+    // Process last tile
+    #pragma unroll
+    for (int kk = 0; kk < BK; ++kk) {
+        #pragma unroll
+        for (int r = 0; r < TM; ++r) {
+            #pragma unroll
+            for (int c = 0; c < TN; ++c) {
+                accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
+                               Bs[read_idx][kk][threadIdx.x * TN + c];
+            }
+        }
+    }
+
+    // Write results
+    int g_row_start = by * BM + threadIdx.y * TM;
+    int g_col_start = bx * BN + threadIdx.x * TN;
+
+    #pragma unroll
+    for (int r = 0; r < TM; ++r) {
+        #pragma unroll
+        for (int c = 0; c < TN; ++c) {
+            int g_r = g_row_start + r;
+            int g_c = g_col_start + c;
+            if (g_r < M && g_c < N) {
+                float val = accum[r][c] * scale;
+                if (g_c > g_r) val = -INFINITY;
+                C[g_r * N + g_c] = val;
+            }
+        }
+    }
 }
 
 // Batched Softmax kernel: one block per (batch*head, row)
@@ -304,29 +489,75 @@ __global__ void batched_softmax_kernel(float* __restrict__ scores,
     }
 }
 
-// Simple batched scores @ V kernel - each thread computes one element
-// scores: (batch * num_heads, seq_len, seq_len)
-// V: (batch * num_heads, seq_len, head_dim)
-// output: (batch * num_heads, seq_len, head_dim)
+// Optimized Batched SV Kernel (Scores * V)
+// Scores: (B*H, S, S)
+// V: (B*H, S, D)
+// Output: (B*H, S, D)
+// M = S, K = S, N = D
 __global__ void batched_sv_kernel(const float* __restrict__ scores,
                                   const float* __restrict__ V,
                                   float* __restrict__ output,
                                   int batch_heads, int seq_len, int head_dim) {
-    int bh = blockIdx.z;
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    if (bh >= batch_heads || row >= seq_len || col >= head_dim) return;
-    
-    const float* score_ptr = scores + (size_t)bh * seq_len * seq_len + (size_t)row * seq_len;
-    const float* v_base = V + (size_t)bh * seq_len * head_dim;
-    
-    float sum = 0.0f;
-    for (int s = 0; s < seq_len; s++) {
-        sum += score_ptr[s] * v_base[(size_t)s * head_dim + col];
+    const int TILE_SIZE = 32;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    int bz = blockIdx.z; // Batch
+
+    int row = by * TILE_SIZE + ty;
+    int col = bx * TILE_SIZE + tx;
+
+    int M = seq_len;
+    int K_dim = seq_len;
+    int N = head_dim;
+
+    // Offsets
+    int s_offset = bz * M * K_dim;
+    int v_offset = bz * K_dim * N;
+    int o_offset = bz * M * N;
+
+    const float* A = scores + s_offset;
+    const float* B = V + v_offset;
+    float* C = output + o_offset;
+
+    float acc = 0.0f;
+
+    __shared__ float As[TILE_SIZE][TILE_SIZE];
+    __shared__ float Bs[TILE_SIZE][TILE_SIZE];
+
+    int num_tiles = (K_dim + TILE_SIZE - 1) / TILE_SIZE;
+
+    for (int t = 0; t < num_tiles; ++t) {
+        int tile_k = t * TILE_SIZE;
+
+        // Load A
+        if (row < M && (tile_k + tx) < K_dim) {
+            As[ty][tx] = A[row * K_dim + tile_k + tx];
+        } else {
+            As[ty][tx] = 0.0f;
+        }
+
+        // Load B
+        if ((tile_k + ty) < K_dim && col < N) {
+            Bs[ty][tx] = B[(tile_k + ty) * N + col];
+        } else {
+            Bs[ty][tx] = 0.0f;
+        }
+
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < TILE_SIZE; ++k) {
+            acc += As[ty][k] * Bs[k][tx];
+        }
+
+        __syncthreads();
     }
-    
-    output[(size_t)bh * seq_len * head_dim + (size_t)row * head_dim + col] = sum;
+
+    if (row < M && col < N) {
+        C[row * N + col] = acc;
+    }
 }
 
 // Host function to launch batched attention
@@ -335,8 +566,12 @@ void launch_batched_attention(const Tensor& Q, const Tensor& K, const Tensor& V,
     // Q @ K^T with causal masking
     Tensor scores({(size_t)batch_heads, (size_t)seq_len, (size_t)seq_len});
     
+    // Optimized QK Kernel Launch
+    // Block: 16x16 threads (256 threads)
+    // Grid: (CEIL_DIV(N, 128), CEIL_DIV(M, 128), batch_heads)
+    // M = seq_len, N = seq_len
     dim3 block_qk(16, 16);
-    dim3 grid_qk((seq_len + 15) / 16, (seq_len + 15) / 16, batch_heads);
+    dim3 grid_qk(CEIL_DIV(seq_len, 128), CEIL_DIV(seq_len, 128), batch_heads);
     batched_qk_kernel<<<grid_qk, block_qk>>>(Q.data(), K.data(), scores.data(),
                                               batch_heads, seq_len, head_dim, scale);
     
@@ -350,9 +585,12 @@ void launch_batched_attention(const Tensor& Q, const Tensor& K, const Tensor& V,
     batched_softmax_kernel<<<grid_softmax, softmax_threads, smem_size>>>(scores.data(),
                                                                           batch_heads, seq_len);
     
-    // scores @ V
-    dim3 block_sv(16, 16);
-    dim3 grid_sv((head_dim + 15) / 16, (seq_len + 15) / 16, batch_heads);
+    // Optimized SV Kernel Launch
+    // Block: 32x32 threads
+    // Grid: (CEIL_DIV(N, 32), CEIL_DIV(M, 32), batch_heads)
+    // M = seq_len, N = head_dim
+    dim3 block_sv(32, 32);
+    dim3 grid_sv(CEIL_DIV(head_dim, 32), CEIL_DIV(seq_len, 32), batch_heads);
     batched_sv_kernel<<<grid_sv, block_sv>>>(scores.data(), V.data(), output.data(),
                                               batch_heads, seq_len, head_dim);
 }
