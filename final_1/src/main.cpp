@@ -131,6 +131,34 @@ int main(int argc, char* argv[]) {
     MPI_Init(&argc, &argv);
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+
+    // Build per-node communicator (used as tensor-parallel communicator)
+    MPI_Comm node_comm = MPI_COMM_NULL;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, mpi_rank, MPI_INFO_NULL, &node_comm);
+    int node_rank = 0, node_size = 1;
+    MPI_Comm_rank(node_comm, &node_rank);
+    MPI_Comm_size(node_comm, &node_size);
+
+    // Leaders communicator: one rank per node (node_rank==0)
+    MPI_Comm leaders_comm = MPI_COMM_NULL;
+    if (node_rank == 0) {
+        MPI_Comm_split(MPI_COMM_WORLD, 0, mpi_rank, &leaders_comm);
+    } else {
+        MPI_Comm_split(MPI_COMM_WORLD, MPI_UNDEFINED, mpi_rank, &leaders_comm);
+    }
+
+    int node_id = 0;
+    int num_nodes = 1;
+    if (node_rank == 0) {
+        MPI_Comm_rank(leaders_comm, &node_id);
+        MPI_Comm_size(leaders_comm, &num_nodes);
+    }
+    // Broadcast node_id/num_nodes to all ranks on the same node
+    MPI_Bcast(&node_id, 1, MPI_INT, 0, node_comm);
+    MPI_Bcast(&num_nodes, 1, MPI_INT, 0, node_comm);
+
+    // Use intra-node communicator for tensor parallelism
+    g_tp_comm = node_comm;
     
     // [GPU Setup] Assign GPU by *node-local rank* (not global rank)
     int local_rank = get_local_rank();
@@ -150,8 +178,9 @@ int main(int argc, char* argv[]) {
     cudaDeviceProp prop;
     CHECK_CUDA(cudaGetDevice(&dev));
     CHECK_CUDA(cudaGetDeviceProperties(&prop, dev));
-    fprintf(stdout, "[rank %d/%d] local_rank=%d gpu=%d (%s) tp_rank=%d/%d\n",
-            mpi_rank, mpi_size, local_rank, dev, prop.name, tp_rank, tp_size);
+        fprintf(stdout, "[rank %d/%d] node=%d/%d node_rank=%d/%d local_rank=%d gpu=%d (%s) tp_rank=%d/%d\n",
+            mpi_rank, mpi_size, node_id, num_nodes, node_rank, node_size,
+            local_rank, dev, prop.name, tp_rank, tp_size);
     fflush(stdout);
 
     parse_args(argc, argv);
@@ -262,21 +291,38 @@ int main(int argc, char* argv[]) {
     // MODEL COMPUTATION                                              //
     ////////////////////////////////////////////////////////////////////
 
-    double st = 0.0, et = 0.0;
+    // Distribute samples across nodes (data-parallel across nodes, TP within node)
+    const int sample_begin = (int)((int64_t)num_samples * node_id / num_nodes);
+    const int sample_end = (int)((int64_t)num_samples * (node_id + 1) / num_nodes);
+    const int local_num_samples = sample_end - sample_begin;
+
+    float* local_outputs_host = nullptr;
+    if (node_rank == 0) {
+        if (node_id == 0) {
+            // Root node writes directly into the final output buffer
+            local_outputs_host = outputs_host + (size_t)sample_begin * VOCAB_SIZE;
+        } else if (local_num_samples > 0) {
+            CHECK_CUDA(cudaMallocHost(&local_outputs_host, (size_t)local_num_samples * VOCAB_SIZE * sizeof(float)));
+        }
+    }
 
     if (mpi_rank == 0) {
-        fprintf(stdout, "Generating...");
+        fprintf(stdout, "Generating...\n");
+        fprintf(stdout, "Data-parallel across nodes: num_nodes=%d, samples=%d\n", num_nodes, num_samples);
+        fprintf(stdout, "- node %d handles samples [%d, %d) (%d samples)\n",
+                node_id, sample_begin, sample_end, local_num_samples);
         fflush(stdout);
     }
 
     CHECK_CUDA(cudaDeviceSynchronize());
     MPI_Barrier(MPI_COMM_WORLD);
 
-    if (mpi_rank == 0) st = get_time();
+    double local_st = 0.0;
+    if (node_rank == 0) local_st = get_time();
 
     /* Call the main computation */
-    // All ranks loop through all samples
-    for (int sample_idx = 0; sample_idx < num_samples; sample_idx++) {
+    // All ranks on the same node cooperate (TP) on the samples assigned to that node.
+    for (int sample_idx = sample_begin; sample_idx < sample_end; sample_idx++) {
         // Get input for this sample
         std::vector<int> input_ids_vec(inputs_ptr + sample_idx * seq_length, 
                                       inputs_ptr + (sample_idx + 1) * seq_length);
@@ -285,11 +331,11 @@ int main(int argc, char* argv[]) {
         Tensor logits;
         model.forward(input_ids_vec, logits);
         
-        // Copy results (Rank 0 only)
-        if (mpi_rank == 0) {
+        // Copy results (node leader only)
+        if (node_rank == 0) {
             // logits is on GPU. Copy to Host pinned memory.
             // logits shape: (1, VOCAB_SIZE)
-            CHECK_CUDA(cudaMemcpy(outputs_host + sample_idx * VOCAB_SIZE, 
+            CHECK_CUDA(cudaMemcpy(local_outputs_host + (size_t)(sample_idx - sample_begin) * VOCAB_SIZE, 
                                   logits.data(), 
                                   VOCAB_SIZE * sizeof(float), 
                                   cudaMemcpyDeviceToHost));
@@ -299,18 +345,59 @@ int main(int argc, char* argv[]) {
     CHECK_CUDA(cudaDeviceSynchronize());
     MPI_Barrier(MPI_COMM_WORLD);
 
+    // Gather outputs from node leaders to global rank 0
+    if (node_rank == 0) {
+        std::vector<int> recv_counts;
+        std::vector<int> recv_displs;
+        if (node_id == 0) {
+            recv_counts.resize(num_nodes);
+            recv_displs.resize(num_nodes);
+            for (int nid = 0; nid < num_nodes; nid++) {
+                int b = (int)((int64_t)num_samples * nid / num_nodes);
+                int e = (int)((int64_t)num_samples * (nid + 1) / num_nodes);
+                recv_counts[nid] = (e - b) * VOCAB_SIZE;
+                recv_displs[nid] = b * VOCAB_SIZE;
+            }
+        }
+
+        int sendcount = local_num_samples * VOCAB_SIZE;
+        void* sendbuf = (node_id == 0) ? MPI_IN_PLACE : (void*)local_outputs_host;
+        float* recvbuf = (node_id == 0) ? outputs_host : nullptr;
+
+        MPI_Gatherv(sendbuf, sendcount, MPI_FLOAT,
+                    recvbuf,
+                    node_id == 0 ? recv_counts.data() : nullptr,
+                    node_id == 0 ? recv_displs.data() : nullptr,
+                    MPI_FLOAT, 0, leaders_comm);
+    }
+
+    // Timing: take the max leader time (critical path)
+    double local_et = 0.0;
+    double local_elapsed = 0.0;
+    if (node_rank == 0) {
+        local_et = get_time();
+        local_elapsed = local_et - local_st;
+    }
+    double max_elapsed = 0.0;
+    if (node_rank == 0) {
+        MPI_Reduce(&local_elapsed, &max_elapsed, 1, MPI_DOUBLE, MPI_MAX, 0, leaders_comm);
+    }
+
     if (mpi_rank == 0) {
-        et = get_time();
         /* Print the result */
         fprintf(stdout, "Done!\n");
-        fprintf(stdout, "Elapsed time: %lf (sec)\n", et - st);
-        fprintf(stdout, "Throughput: %lf (samples/sec)\n\n", 
-                num_samples / (et - st));
+        fprintf(stdout, "Elapsed time (max over nodes): %lf (sec)\n", max_elapsed);
+        fprintf(stdout, "Throughput: %lf (samples/sec)\n\n",
+                num_samples / max_elapsed);
     }
 
     ////////////////////////////////////////////////////////////////////
     // FINALIZATION                                                   //
     ////////////////////////////////////////////////////////////////////
+
+    if (node_rank == 0 && node_id != 0 && local_outputs_host != nullptr) {
+        CHECK_CUDA(cudaFreeHost(local_outputs_host));
+    }
 
     if (mpi_rank == 0) {
         /* Save outputs */
@@ -427,6 +514,11 @@ int main(int argc, char* argv[]) {
     }
 
     /* MPI Finalization */
+    if (leaders_comm != MPI_COMM_NULL) {
+        MPI_Comm_free(&leaders_comm);
+    }
+    // NOTE: node_comm is intentionally not freed here because g_tp_comm points to it
+    // and other objects may still reference g_tp_comm before MPI_Finalize.
     MPI_Finalize();
     return 0;
 }
