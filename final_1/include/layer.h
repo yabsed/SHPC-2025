@@ -71,6 +71,12 @@ private:
     int* d_map_indices_ = nullptr;
     float* d_weights_ = nullptr;
     size_t map_capacity_ = 0;
+
+    // GPU Sorting Buffers
+    int* d_expert_counts_ = nullptr;
+    int* d_expert_write_pos_ = nullptr;
+    int* h_expert_counts_ = nullptr;
+    int* h_expert_offsets_ = nullptr;
     
     // [TP 추가]
     int mpi_rank_;
@@ -83,8 +89,7 @@ private:
     int num_expert_streams_ = 0;
     bool expert_parallel_initialized_ = false;
     
-    void route_tokens(const Tensor& router_logits, std::vector<int>& top_k_indices,
-                     std::vector<float>& top_k_weights);
+    void route_tokens(const Tensor& router_logits);
 };
 
 // Multi-Head Attention

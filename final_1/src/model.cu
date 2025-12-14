@@ -120,6 +120,30 @@ __global__ void scatter_moe_output_kernel(const float* sorted_output, float* y,
     atomicAdd(&y[dest_row * hidden_size + col], val);
 }
 
+// [MoE Sort]: Count experts
+__global__ void compute_expert_counts_kernel(const int* topk_indices, int* expert_counts, int num_assignments) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_assignments) return;
+    
+    int expert_idx = topk_indices[idx];
+    atomicAdd(&expert_counts[expert_idx], 1);
+}
+
+// [MoE Sort]: Scatter indices to sorted position
+__global__ void scatter_moe_index_kernel(const int* topk_indices, const float* topk_weights,
+                                         int* map_indices, float* sorted_weights,
+                                         int* expert_write_pos, int num_assignments, int num_experts_per_tok) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_assignments) return;
+    
+    int expert_idx = topk_indices[idx];
+    int pos = atomicAdd(&expert_write_pos[expert_idx], 1);
+    
+    // map_indices stores the original token index
+    map_indices[pos] = idx / num_experts_per_tok;
+    sorted_weights[pos] = topk_weights[idx];
+}
+
 // [Attention] Permute (B, S, H, D) -> (B, H, S, D)
 __global__ void permute_0213_kernel(const float* src, float* dst, int B, int S, int H, int D) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -418,6 +442,12 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
         expert_bias_ = Tensor::load_from_file(ss_bias.str());
     }
 
+    // Allocate GPU sorting buffers
+    CHECK_CUDA(cudaMalloc(&d_expert_counts_, NUM_EXPERTS * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&d_expert_write_pos_, NUM_EXPERTS * sizeof(int)));
+    CHECK_CUDA(cudaMallocHost(&h_expert_counts_, NUM_EXPERTS * sizeof(int)));
+    CHECK_CUDA(cudaMallocHost(&h_expert_offsets_, NUM_EXPERTS * sizeof(int)));
+
     // Expert-parallel GPU resources (only beneficial when mpi_world_size_ == 1)
     // Keep it conservative to avoid creating too many streams.
     num_expert_streams_ = (int)std::min<size_t>(8, NUM_EXPERTS);
@@ -437,6 +467,11 @@ SparseMoeBlock::~SparseMoeBlock() {
     if (d_map_indices_ != nullptr) CHECK_CUDA(cudaFree(d_map_indices_));
     if (d_weights_ != nullptr) CHECK_CUDA(cudaFree(d_weights_));
 
+    if (d_expert_counts_ != nullptr) CHECK_CUDA(cudaFree(d_expert_counts_));
+    if (d_expert_write_pos_ != nullptr) CHECK_CUDA(cudaFree(d_expert_write_pos_));
+    if (h_expert_counts_ != nullptr) CHECK_CUDA(cudaFreeHost(h_expert_counts_));
+    if (h_expert_offsets_ != nullptr) CHECK_CUDA(cudaFreeHost(h_expert_offsets_));
+
     if (gather_done_event_ != nullptr) CHECK_CUDA(cudaEventDestroy(gather_done_event_));
     for (auto ev : expert_done_events_) {
         if (ev != nullptr) CHECK_CUDA(cudaEventDestroy(ev));
@@ -446,9 +481,7 @@ SparseMoeBlock::~SparseMoeBlock() {
     }
 }
 
-void SparseMoeBlock::route_tokens(const Tensor& router_logits, 
-                                   std::vector<int>& top_k_indices,
-                                   std::vector<float>& top_k_weights) {
+void SparseMoeBlock::route_tokens(const Tensor& router_logits) {
     size_t num_tokens = router_logits.size(0);
     size_t out_elems = num_tokens * NUM_EXPERTS_PER_TOK;
 
@@ -465,12 +498,6 @@ void SparseMoeBlock::route_tokens(const Tensor& router_logits,
     const float* bias_ptr = (USE_EXPERT_BIAS && expert_bias_.size() > 0) ? expert_bias_.data() : nullptr;
     moe_topk_route_kernel<<<(int)num_tokens, 32>>>(router_logits.data(), bias_ptr, (int)num_tokens,
                                                    d_topk_indices_, d_topk_weights_);
-
-    // Copy only top-k outputs to host (small)
-    top_k_indices.resize(out_elems);
-    top_k_weights.resize(out_elems);
-    CHECK_CUDA(cudaMemcpy(top_k_indices.data(), d_topk_indices_, out_elems * sizeof(int), cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(top_k_weights.data(), d_topk_weights_, out_elems * sizeof(float), cudaMemcpyDeviceToHost));
 }
 
 void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) {
@@ -483,49 +510,39 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
     router_logits = Tensor({num_tokens, NUM_EXPERTS});
     tensor_ops::matmul_transposed(x_flat, gate_, router_logits);
     
-    std::vector<int> top_k_indices;
-    std::vector<float> top_k_weights;
-    route_tokens(router_logits, top_k_indices, top_k_weights);
+    route_tokens(router_logits);
     
-    // [Performance Optimization] Gather-Matmul-Scatter (Batch Execution)
-    
-    // 1. Sort tokens by expert
-    std::vector<std::vector<std::pair<int, int>>> expert_map(NUM_EXPERTS);
-    for (size_t t = 0; t < num_tokens; t++) {
-        for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            int global_idx = t * NUM_EXPERTS_PER_TOK + k;
-            int expert_idx = top_k_indices[global_idx];
-            expert_map[expert_idx].push_back({(int)t, global_idx});
-        }
-    }
+    // [Performance Optimization] GPU-based Sort & Gather
+    int total_assignments = num_tokens * NUM_EXPERTS_PER_TOK;
 
-    std::vector<int> h_map_indices;
-    std::vector<float> h_weights;
-    std::vector<int> expert_offsets;
-    std::vector<int> expert_counts;
+    // 1. Reset counts
+    CHECK_CUDA(cudaMemset(d_expert_counts_, 0, NUM_EXPERTS * sizeof(int)));
     
+    // 2. Count experts
+    int threads = 256;
+    int blocks = (total_assignments + threads - 1) / threads;
+    compute_expert_counts_kernel<<<blocks, threads>>>(d_topk_indices_, d_expert_counts_, total_assignments);
+    
+    // 3. Copy counts to Host (Async)
+    CHECK_CUDA(cudaMemcpyAsync(h_expert_counts_, d_expert_counts_, NUM_EXPERTS * sizeof(int), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaStreamSynchronize(0)); // Wait for counts
+    
+    // 4. Compute Offsets (Host)
+    std::vector<int> expert_offsets(NUM_EXPERTS);
+    std::vector<int> expert_counts(NUM_EXPERTS);
     int current_offset = 0;
-    h_map_indices.reserve(num_tokens * NUM_EXPERTS_PER_TOK);
-    h_weights.reserve(num_tokens * NUM_EXPERTS_PER_TOK);
-    
-    for (size_t e = 0; e < NUM_EXPERTS; e++) {
-        expert_offsets.push_back(current_offset);
-        int count = expert_map[e].size();
-        expert_counts.push_back(count);
-        
-        for (auto& pair : expert_map[e]) {
-            h_map_indices.push_back(pair.first);
-            h_weights.push_back(top_k_weights[pair.second]);
-        }
-        current_offset += count;
+    for (int i = 0; i < NUM_EXPERTS; i++) {
+        expert_counts[i] = h_expert_counts_[i];
+        expert_offsets[i] = current_offset;
+        h_expert_offsets_[i] = current_offset;
+        current_offset += expert_counts[i];
     }
     
-    int total_assignments = h_map_indices.size();
+    // 5. Copy offsets to Device (for atomic counter init)
+    CHECK_CUDA(cudaMemcpyAsync(d_expert_write_pos_, h_expert_offsets_, NUM_EXPERTS * sizeof(int), cudaMemcpyHostToDevice));
     
-    // 2. Prepare GPU Buffers for Gather
-    Tensor sorted_input({(size_t)total_assignments, hidden_size});
-    
-    // Reuse device buffers to avoid per-step cudaMalloc/cudaFree
+    // 6. Scatter Indices (GPU)
+    // Ensure buffers
     if (map_capacity_ < (size_t)total_assignments) {
         if (d_map_indices_ != nullptr) CHECK_CUDA(cudaFree(d_map_indices_));
         if (d_weights_ != nullptr) CHECK_CUDA(cudaFree(d_weights_));
@@ -533,12 +550,14 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
         CHECK_CUDA(cudaMalloc(&d_weights_, total_assignments * sizeof(float)));
         map_capacity_ = (size_t)total_assignments;
     }
-    CHECK_CUDA(cudaMemcpy(d_map_indices_, h_map_indices.data(), total_assignments * sizeof(int), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(d_weights_, h_weights.data(), total_assignments * sizeof(float), cudaMemcpyHostToDevice));
     
-    // 3. Gather
-    int threads = 256;
-    int blocks = (total_assignments * hidden_size + threads - 1) / threads;
+    scatter_moe_index_kernel<<<blocks, threads>>>(d_topk_indices_, d_topk_weights_,
+                                                  d_map_indices_, d_weights_,
+                                                  d_expert_write_pos_, total_assignments, NUM_EXPERTS_PER_TOK);
+    
+    // 7. Gather
+    Tensor sorted_input({(size_t)total_assignments, hidden_size});
+    blocks = (total_assignments * hidden_size + threads - 1) / threads;
     gather_moe_input_kernel<<<blocks, threads>>>(x_flat.data(), sorted_input.data(), d_map_indices_, 
                                                  total_assignments, hidden_size);
 
