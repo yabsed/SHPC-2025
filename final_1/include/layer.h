@@ -74,9 +74,18 @@ private:
 
     // GPU Sorting Buffers
     int* d_expert_counts_ = nullptr;
+    int* d_expert_offsets_ = nullptr;
     int* d_expert_write_pos_ = nullptr;
     int* h_expert_counts_ = nullptr;
     int* h_expert_offsets_ = nullptr;
+
+    // GPU scan workspace (CUB)
+    void* d_scan_temp_ = nullptr;
+    size_t scan_temp_bytes_ = 0;
+
+    // Metadata copy stream (overlap small D2H with gather/expert compute)
+    cudaStream_t meta_stream_ = nullptr;
+    cudaEvent_t meta_ready_event_ = nullptr;
     
     // [TP 추가]
     int mpi_rank_;

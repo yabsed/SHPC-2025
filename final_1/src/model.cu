@@ -11,6 +11,8 @@
 #include <mpi.h>
 #include <cuda_runtime.h>
 
+#include <cub/cub.cuh>
+
 #include <cmath>
 
 extern MPI_Comm g_tp_comm;
@@ -510,9 +512,14 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
 
     // Allocate GPU sorting buffers
     CHECK_CUDA(cudaMalloc(&d_expert_counts_, NUM_EXPERTS * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&d_expert_offsets_, NUM_EXPERTS * sizeof(int)));
     CHECK_CUDA(cudaMalloc(&d_expert_write_pos_, NUM_EXPERTS * sizeof(int)));
     CHECK_CUDA(cudaMallocHost(&h_expert_counts_, NUM_EXPERTS * sizeof(int)));
     CHECK_CUDA(cudaMallocHost(&h_expert_offsets_, NUM_EXPERTS * sizeof(int)));
+
+    // Metadata stream/event for overlapping small D2H copies
+    CHECK_CUDA(cudaStreamCreateWithFlags(&meta_stream_, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaEventCreateWithFlags(&meta_ready_event_, cudaEventDisableTiming));
 
     // Expert-parallel GPU resources (only beneficial when mpi_world_size_ == 1)
     // Keep it conservative to avoid creating too many streams.
@@ -534,9 +541,14 @@ SparseMoeBlock::~SparseMoeBlock() {
     if (d_weights_ != nullptr) CHECK_CUDA(cudaFree(d_weights_));
 
     if (d_expert_counts_ != nullptr) CHECK_CUDA(cudaFree(d_expert_counts_));
+    if (d_expert_offsets_ != nullptr) CHECK_CUDA(cudaFree(d_expert_offsets_));
     if (d_expert_write_pos_ != nullptr) CHECK_CUDA(cudaFree(d_expert_write_pos_));
     if (h_expert_counts_ != nullptr) CHECK_CUDA(cudaFreeHost(h_expert_counts_));
     if (h_expert_offsets_ != nullptr) CHECK_CUDA(cudaFreeHost(h_expert_offsets_));
+
+    if (d_scan_temp_ != nullptr) CHECK_CUDA(cudaFree(d_scan_temp_));
+    if (meta_ready_event_ != nullptr) CHECK_CUDA(cudaEventDestroy(meta_ready_event_));
+    if (meta_stream_ != nullptr) CHECK_CUDA(cudaStreamDestroy(meta_stream_));
 
     if (gather_done_event_ != nullptr) CHECK_CUDA(cudaEventDestroy(gather_done_event_));
     for (auto ev : expert_done_events_) {
@@ -588,24 +600,37 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
     int threads = 256;
     int blocks = (total_assignments + threads - 1) / threads;
     compute_expert_counts_kernel<<<blocks, threads>>>(d_topk_indices_, d_expert_counts_, total_assignments);
-    
-    // 3. Copy counts to Host (Async)
-    CHECK_CUDA(cudaMemcpyAsync(h_expert_counts_, d_expert_counts_, NUM_EXPERTS * sizeof(int), cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaStreamSynchronize(0)); // Wait for counts
-    
-    // 4. Compute Offsets (Host)
-    std::vector<int> expert_offsets(NUM_EXPERTS);
-    std::vector<int> expert_counts(NUM_EXPERTS);
-    int current_offset = 0;
-    for (int i = 0; i < NUM_EXPERTS; i++) {
-        expert_counts[i] = h_expert_counts_[i];
-        expert_offsets[i] = current_offset;
-        h_expert_offsets_[i] = current_offset;
-        current_offset += expert_counts[i];
+
+    // 3. Offsets on GPU (exclusive prefix-sum)
+    // d_expert_offsets_[i] = sum_{j<i} d_expert_counts_[j]
+    {
+        void* temp = d_scan_temp_;
+        size_t temp_bytes = scan_temp_bytes_;
+        CHECK_CUDA(cub::DeviceScan::ExclusiveSum(nullptr, temp_bytes,
+                                                 d_expert_counts_, d_expert_offsets_,
+                                                 (int)NUM_EXPERTS, 0));
+        if (temp == nullptr || temp_bytes > scan_temp_bytes_) {
+            if (d_scan_temp_ != nullptr) CHECK_CUDA(cudaFree(d_scan_temp_));
+            CHECK_CUDA(cudaMalloc(&d_scan_temp_, temp_bytes));
+            scan_temp_bytes_ = temp_bytes;
+        }
+        CHECK_CUDA(cub::DeviceScan::ExclusiveSum(d_scan_temp_, scan_temp_bytes_,
+                                                 d_expert_counts_, d_expert_offsets_,
+                                                 (int)NUM_EXPERTS, 0));
     }
-    
-    // 5. Copy offsets to Device (for atomic counter init)
-    CHECK_CUDA(cudaMemcpyAsync(d_expert_write_pos_, h_expert_offsets_, NUM_EXPERTS * sizeof(int), cudaMemcpyHostToDevice));
+
+    // 4. Initialize write positions from offsets (GPU -> GPU)
+    CHECK_CUDA(cudaMemcpyAsync(d_expert_write_pos_, d_expert_offsets_, NUM_EXPERTS * sizeof(int),
+                               cudaMemcpyDeviceToDevice, 0));
+
+    // 5. Kick off tiny metadata copy (counts + offsets) on a separate stream.
+    // This removes the early global sync; we will only sync right before launching per-expert MLPs.
+    CHECK_CUDA(cudaEventRecord(meta_ready_event_, 0));
+    CHECK_CUDA(cudaStreamWaitEvent(meta_stream_, meta_ready_event_, 0));
+    CHECK_CUDA(cudaMemcpyAsync(h_expert_counts_, d_expert_counts_, NUM_EXPERTS * sizeof(int),
+                               cudaMemcpyDeviceToHost, meta_stream_));
+    CHECK_CUDA(cudaMemcpyAsync(h_expert_offsets_, d_expert_offsets_, NUM_EXPERTS * sizeof(int),
+                               cudaMemcpyDeviceToHost, meta_stream_));
     
     // 6. Scatter Indices (GPU)
     // Ensure buffers
@@ -637,6 +662,17 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
     
     // 4. Batch Execution
     Tensor sorted_output({(size_t)total_assignments, hidden_size});
+
+    // Ensure expert metadata is available before we build per-expert views.
+    // (Tiny copy is overlapped with scatter/gather above.)
+    CHECK_CUDA(cudaStreamSynchronize(meta_stream_));
+
+    std::vector<int> expert_offsets(NUM_EXPERTS);
+    std::vector<int> expert_counts(NUM_EXPERTS);
+    for (int i = 0; i < NUM_EXPERTS; i++) {
+        expert_counts[i] = h_expert_counts_[i];
+        expert_offsets[i] = h_expert_offsets_[i];
+    }
 
     if (expert_parallel_initialized_ && mpi_world_size_ == 1 && num_expert_streams_ > 0) {
         // Expert-parallel GPU execution via multiple streams (single-rank only)
