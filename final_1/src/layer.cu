@@ -44,116 +44,158 @@ __device__ inline float block_reduce_sum(float val) {
 }
 
 // ============================================================================
-// 1. Ultra-Optimized MatMul Transposed (Register Blocking + ILP)
+// 1. High-Performance MatMul Transposed (Tiled + Register Blocking + Double Buffering)
 // ============================================================================
 
-// Key Optimization: Process 4 output rows PER BLOCK to reuse vector A.
-// Reduces global memory read of A by 4x.
-// Grid: (CEIL_DIV(N, 4), M, 1), Block: (256, 1, 1)
-__global__ void matmul_transposed_multi_row_kernel(const float* __restrict__ A, 
-                                                   const float* __restrict__ B, 
-                                                   float* __restrict__ C, 
-                                                   int M, int K, int N) {
-    // Each block computes 4 outputs: C[m, n], C[m, n+1], C[m, n+2], C[m, n+3]
-    int n_base = blockIdx.x * 4;
-    int m = blockIdx.y;
+// C = A × B^T where A is (M, K) and B is (N, K) stored row-major
+// Each block computes a 128×128 tile of C
+// Each thread computes an 8×8 sub-tile
+// Double buffering hides memory latency
 
-    if (n_base >= N || m >= M) return;
+#define BM 128
+#define BN 128
+#define BK 16
+#define TM 8
+#define TN 8
 
-    const float* A_row = A + m * K;
-    
-    // Accumulators for 4 rows (ILP & Reuse)
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
-    float sum2 = 0.0f;
-    float sum3 = 0.0f;
+__global__ __launch_bounds__(256)
+void matmul_transposed_tiled_kernel(const float* __restrict__ A,
+                                    const float* __restrict__ B,
+                                    float* __restrict__ C,
+                                    int M, int K, int N) {
+    // Shared memory with double buffering
+    __shared__ float As[2][BK][BM];
+    __shared__ float Bs[2][BK][BN];
 
-    // Check boundary for N (in case N is not divisible by 4)
-    bool has_r1 = (n_base + 1 < N);
-    bool has_r2 = (n_base + 2 < N);
-    bool has_r3 = (n_base + 3 < N);
+    // Accumulators in registers (8×8 per thread)
+    float accum[TM][TN] = {0.0f};
 
-    const float* B_row0 = B + (n_base + 0) * K;
-    const float* B_row1 = has_r1 ? B + (n_base + 1) * K : nullptr;
-    const float* B_row2 = has_r2 ? B + (n_base + 2) * K : nullptr;
-    const float* B_row3 = has_r3 ? B + (n_base + 3) * K : nullptr;
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
 
-    int tid = threadIdx.x;
-    int stride = blockDim.x;
+    int A_row_base = by * BM;
+    int B_row_base = bx * BN;  // B is (N, K), so this is the N dimension
 
-    // 1. Vectorized Main Loop (float4)
-    int k_vec_end = (K / 4) * 4;
-    
-    #pragma unroll 4
-    for (int k = tid * 4; k < k_vec_end; k += stride * 4) {
-        // Load A once, reuse 4 times! (Huge Bandwidth Saving)
-        float4 a_val = FETCH_FLOAT4(A_row[k]);
+    int write_idx = 0;
+    int read_idx = 0;
 
-        // Row 0
-        float4 b_val0 = FETCH_FLOAT4(B_row0[k]);
-        sum0 += a_val.x * b_val0.x;
-        sum0 += a_val.y * b_val0.y;
-        sum0 += a_val.z * b_val0.z;
-        sum0 += a_val.w * b_val0.w;
+    // Load first tile into buffer 0
+    // Load A tile: A is (M, K), load BM rows × BK columns
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int t_idx = tid * 8 + i;
+        int row = t_idx / BK;  // 0..127
+        int col = t_idx % BK;  // 0..15
 
-        // Row 1
-        if (has_r1) {
-            float4 b_val1 = FETCH_FLOAT4(B_row1[k]);
-            sum1 += a_val.x * b_val1.x;
-            sum1 += a_val.y * b_val1.y;
-            sum1 += a_val.z * b_val1.z;
-            sum1 += a_val.w * b_val1.w;
+        int g_r = A_row_base + row;
+        int g_c = col;
+
+        if (g_r < M && g_c < K)
+            As[0][col][row] = A[g_r * K + g_c];
+        else
+            As[0][col][row] = 0.0f;
+    }
+
+    // Load B tile: B is (N, K), we want BN rows × BK columns
+    // B[n][k] = B[n * K + k], we load into Bs[k][n]
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int t_idx = tid * 8 + i;
+        int row = t_idx / BN;  // 0..15 (K dimension)
+        int col = t_idx % BN;  // 0..127 (N dimension)
+
+        int g_n = B_row_base + col;  // N index
+        int g_k = row;               // K index
+
+        if (g_n < N && g_k < K)
+            Bs[0][row][col] = B[g_n * K + g_k];
+        else
+            Bs[0][row][col] = 0.0f;
+    }
+
+    __syncthreads();
+
+    // Main loop over K dimension
+    for (int k = BK; k < K; k += BK) {
+        write_idx = 1 - read_idx;
+
+        // Compute using current buffer
+        #pragma unroll
+        for (int kk = 0; kk < BK; ++kk) {
+            #pragma unroll
+            for (int r = 0; r < TM; ++r) {
+                #pragma unroll
+                for (int c = 0; c < TN; ++c) {
+                    accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
+                                   Bs[read_idx][kk][threadIdx.x * TN + c];
+                }
+            }
         }
-        // Row 2
-        if (has_r2) {
-            float4 b_val2 = FETCH_FLOAT4(B_row2[k]);
-            sum2 += a_val.x * b_val2.x;
-            sum2 += a_val.y * b_val2.y;
-            sum2 += a_val.z * b_val2.z;
-            sum2 += a_val.w * b_val2.w;
+
+        // Load next A tile
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int t_idx = tid * 8 + i;
+            int row = t_idx / BK;
+            int col = t_idx % BK;
+
+            int g_r = A_row_base + row;
+            int g_c = k + col;
+
+            if (g_r < M && g_c < K)
+                As[write_idx][col][row] = A[g_r * K + g_c];
+            else
+                As[write_idx][col][row] = 0.0f;
         }
-        // Row 3
-        if (has_r3) {
-            float4 b_val3 = FETCH_FLOAT4(B_row3[k]);
-            sum3 += a_val.x * b_val3.x;
-            sum3 += a_val.y * b_val3.y;
-            sum3 += a_val.z * b_val3.z;
-            sum3 += a_val.w * b_val3.w;
+
+        // Load next B tile
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int t_idx = tid * 8 + i;
+            int row = t_idx / BN;
+            int col = t_idx % BN;
+
+            int g_n = B_row_base + col;
+            int g_k = k + row;
+
+            if (g_n < N && g_k < K)
+                Bs[write_idx][row][col] = B[g_n * K + g_k];
+            else
+                Bs[write_idx][row][col] = 0.0f;
+        }
+
+        __syncthreads();
+        read_idx = write_idx;
+    }
+
+    // Process last tile
+    #pragma unroll
+    for (int kk = 0; kk < BK; ++kk) {
+        #pragma unroll
+        for (int r = 0; r < TM; ++r) {
+            #pragma unroll
+            for (int c = 0; c < TN; ++c) {
+                accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
+                               Bs[read_idx][kk][threadIdx.x * TN + c];
+            }
         }
     }
 
-    // 2. Scalar Tail Loop
-    for (int k = k_vec_end + tid; k < K; k += stride) {
-        float a_val = A_row[k];
-        sum0 += a_val * B_row0[k];
-        if (has_r1) sum1 += a_val * B_row1[k];
-        if (has_r2) sum2 += a_val * B_row2[k];
-        if (has_r3) sum3 += a_val * B_row3[k];
-    }
+    // Write results to global memory
+    int g_row_start = by * BM + threadIdx.y * TM;
+    int g_col_start = bx * BN + threadIdx.x * TN;
 
-    // 3. Independent Reductions
-    // Note: block_reduce_sum uses shared memory, so we must serialize calls 
-    // or use different shared memory slots. Serializing is safer/easier here.
-    sum0 = block_reduce_sum(sum0);
-    // __syncthreads() is inside block_reduce_sum, but we need to ensure 
-    // shared memory is free for next reduction if we reuse the function logic.
-    // The provided block_reduce_sum is self-contained with syncs.
-    
-    // However, calling it 4 times sequentially is slow due to barriers.
-    // Better: Only thread 0 writes. 
-    // Optimization: Parallel warp reduction is hard without shmem conflict.
-    // Let's stick to serial reduction since reduction is small part of total time (K is large).
-    
-    if (has_r1) sum1 = block_reduce_sum(sum1);
-    if (has_r2) sum2 = block_reduce_sum(sum2);
-    if (has_r3) sum3 = block_reduce_sum(sum3);
-
-    // 4. Write Results
-    if (tid == 0) {
-        C[m * N + n_base + 0] = sum0;
-        if (has_r1) C[m * N + n_base + 1] = sum1;
-        if (has_r2) C[m * N + n_base + 2] = sum2;
-        if (has_r3) C[m * N + n_base + 3] = sum3;
+    #pragma unroll
+    for (int r = 0; r < TM; ++r) {
+        #pragma unroll
+        for (int c = 0; c < TN; ++c) {
+            int g_r = g_row_start + r;
+            int g_c = g_col_start + c;
+            if (g_r < M && g_c < N) {
+                C[g_r * N + g_c] = accum[r][c];
+            }
+        }
     }
 }
 
@@ -532,17 +574,18 @@ void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
     CHECK_CUDA(cudaGetLastError());
 }
 
-// [MODIFIED] Uses Multi-Row Kernel (4 rows per block)
+// [MODIFIED] Uses High-Performance Tiled Kernel (128×128 tiles, 8×8 per thread)
 void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
     int M = a.size(0);
     int K = a.size(1);
     int N = b.size(0); // b is (N, K)
     
-    // Each block handles 4 output rows.
-    dim3 block(256);
-    dim3 grid(CEIL_DIV(N, 4), M);
+    // Block: 16×16 = 256 threads, each computes 8×8 outputs
+    // Grid: covers M×N output with 128×128 tiles
+    dim3 dimBlock(16, 16);
+    dim3 dimGrid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
     
-    matmul_transposed_multi_row_kernel<<<grid, block, 0, stream>>>(a.data(), b.data(), c.data(), M, K, N);
+    matmul_transposed_tiled_kernel<<<dimGrid, dimBlock, 0, stream>>>(a.data(), b.data(), c.data(), M, K, N);
     CHECK_CUDA(cudaGetLastError());
 }
 
