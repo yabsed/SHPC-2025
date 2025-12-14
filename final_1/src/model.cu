@@ -631,6 +631,26 @@ Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
     MPI_Comm_rank(g_tp_comm, &mpi_rank_);
     MPI_Comm_size(g_tp_comm, &mpi_world_size_);
 
+    // KV heads are fewer than Q heads (GQA). When TP degree exceeds NUM_KEY_VALUE_HEADS,
+    // we cannot shard K/V by tp_size without splitting within a head (HEAD_DIM).
+    // For the 4-node setting (tp=16, kv_heads=8), we shard K/V by kv_heads (=8)
+    // and replicate each K/V shard across 2 ranks.
+    int kv_world_size = mpi_world_size_;
+    int kv_rank = mpi_rank_;
+    if (mpi_world_size_ > (int)NUM_KEY_VALUE_HEADS) {
+        if (mpi_world_size_ % (int)NUM_KEY_VALUE_HEADS != 0) {
+            if (mpi_rank_ == 0) {
+                fprintf(stderr,
+                        "Error: tp_size=%d must be divisible by NUM_KEY_VALUE_HEADS=%zu for KV replication.\n",
+                        mpi_world_size_, NUM_KEY_VALUE_HEADS);
+            }
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        const int kv_rep = mpi_world_size_ / (int)NUM_KEY_VALUE_HEADS;
+        kv_world_size = (int)NUM_KEY_VALUE_HEADS;
+        kv_rank = mpi_rank_ / kv_rep; // maps ranks {0,1}->{0}, {2,3}->{1}, ...
+    }
+
     std::stringstream ss_q, ss_k, ss_v, ss_o, ss_q_ln, ss_k_ln;
     ss_q << "layers." << layer_idx << ".self_attn.q_proj.weight";
     ss_k << "layers." << layer_idx << ".self_attn.k_proj.weight";
@@ -640,8 +660,8 @@ Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
     ss_k_ln << "layers." << layer_idx << ".self_attn.k_layernorm.weight";
     
     q_proj_ = load_and_slice_tensor(ss_q.str(), SliceType::ROW, mpi_rank_, mpi_world_size_);
-    k_proj_ = load_and_slice_tensor(ss_k.str(), SliceType::ROW, mpi_rank_, mpi_world_size_);
-    v_proj_ = load_and_slice_tensor(ss_v.str(), SliceType::ROW, mpi_rank_, mpi_world_size_);
+    k_proj_ = load_and_slice_tensor(ss_k.str(), SliceType::ROW, kv_rank, kv_world_size);
+    v_proj_ = load_and_slice_tensor(ss_v.str(), SliceType::ROW, kv_rank, kv_world_size);
     o_proj_ = load_and_slice_tensor(ss_o.str(), SliceType::COLUMN, mpi_rank_, mpi_world_size_);
     
     q_layernorm_ = std::make_unique<RMSNorm>(ss_q_ln.str());
@@ -653,9 +673,16 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
-    
-    size_t local_num_q_heads = NUM_ATTENTION_HEADS / mpi_world_size_;
-    size_t local_num_kv_heads = NUM_KEY_VALUE_HEADS / mpi_world_size_;
+
+    // Derive local head counts from actual sliced weight shapes.
+    size_t local_num_q_heads = (size_t)q_proj_.size(0) / (size_t)HEAD_DIM;
+    size_t local_num_kv_heads = (size_t)k_proj_.size(0) / (size_t)HEAD_DIM;
+    if (local_num_q_heads == 0 || local_num_kv_heads == 0) {
+        fprintf(stderr,
+                "Error: invalid local heads (q=%zu, kv=%zu) on rank %d/%d\n",
+                local_num_q_heads, local_num_kv_heads, mpi_rank_, mpi_world_size_);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
     
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
@@ -692,8 +719,10 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     
     Tensor k_repeated({batch, local_num_q_heads, seq_len, HEAD_DIM});
     Tensor v_repeated({batch, local_num_q_heads, seq_len, HEAD_DIM});
-    tensor_ops::repeat_kv(k, NUM_KEY_VALUE_GROUPS, k_repeated);
-    tensor_ops::repeat_kv(v, NUM_KEY_VALUE_GROUPS, v_repeated);
+    size_t n_rep_local = local_num_q_heads / local_num_kv_heads;
+    if (n_rep_local < 1) n_rep_local = 1;
+    tensor_ops::repeat_kv(k, n_rep_local, k_repeated);
+    tensor_ops::repeat_kv(v, n_rep_local, v_repeated);
     
     float scale = 1.0f / std::sqrt((float)HEAD_DIM);
     Tensor attn_output({batch, local_num_q_heads, seq_len, HEAD_DIM});

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-: ${NODES:=4}
+: ${NODES:=2}
 : ${PROCS_PER_NODE:=4}
 : ${SHPC_CUDA_AWARE_MPI:=1}
 
