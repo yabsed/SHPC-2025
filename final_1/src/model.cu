@@ -221,6 +221,142 @@ __global__ void causal_mask_kernel(float* scores, int seq_len) {
     if (c > r) scores[idx] = -INFINITY;
 }
 
+// ============================================================================
+// Batched Fused Attention Kernels (Parallelized across batch and heads)
+// ============================================================================
+
+// Simple batched Q @ K^T kernel - each thread computes one element
+// Q, K: (batch * num_heads, seq_len, head_dim)
+// scores: (batch * num_heads, seq_len, seq_len)
+__global__ void batched_qk_kernel(const float* __restrict__ Q,
+                                  const float* __restrict__ K,
+                                  float* __restrict__ scores,
+                                  int batch_heads, int seq_len, int head_dim,
+                                  float scale) {
+    int bh = blockIdx.z;
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if (bh >= batch_heads || row >= seq_len || col >= seq_len) return;
+    
+    const float* q_ptr = Q + (size_t)bh * seq_len * head_dim + (size_t)row * head_dim;
+    const float* k_ptr = K + (size_t)bh * seq_len * head_dim + (size_t)col * head_dim;
+    
+    float sum = 0.0f;
+    for (int d = 0; d < head_dim; d++) {
+        sum += q_ptr[d] * k_ptr[d];
+    }
+    
+    sum *= scale;
+    if (col > row) sum = -INFINITY;
+    
+    scores[(size_t)bh * seq_len * seq_len + (size_t)row * seq_len + col] = sum;
+}
+
+// Batched Softmax kernel: one block per (batch*head, row)
+__global__ void batched_softmax_kernel(float* __restrict__ scores,
+                                       int batch_heads, int seq_len) {
+    extern __shared__ float sdata[];
+    
+    int bh = blockIdx.y;
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    
+    if (bh >= batch_heads || row >= seq_len) return;
+    
+    float* row_ptr = scores + (size_t)bh * seq_len * seq_len + (size_t)row * seq_len;
+    
+    // Find max
+    float local_max = -FLT_MAX;
+    for (int i = tid; i < seq_len; i += blockDim.x) {
+        local_max = fmaxf(local_max, row_ptr[i]);
+    }
+    sdata[tid] = local_max;
+    __syncthreads();
+    
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] = fmaxf(sdata[tid], sdata[tid + s]);
+        __syncthreads();
+    }
+    float max_val = sdata[0];
+    __syncthreads();
+    
+    // Compute exp and sum
+    float local_sum = 0.0f;
+    for (int i = tid; i < seq_len; i += blockDim.x) {
+        float val = expf(row_ptr[i] - max_val);
+        row_ptr[i] = val;
+        local_sum += val;
+    }
+    sdata[tid] = local_sum;
+    __syncthreads();
+    
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    float sum_val = sdata[0];
+    float inv_sum = 1.0f / sum_val;
+    
+    // Normalize
+    for (int i = tid; i < seq_len; i += blockDim.x) {
+        row_ptr[i] *= inv_sum;
+    }
+}
+
+// Simple batched scores @ V kernel - each thread computes one element
+// scores: (batch * num_heads, seq_len, seq_len)
+// V: (batch * num_heads, seq_len, head_dim)
+// output: (batch * num_heads, seq_len, head_dim)
+__global__ void batched_sv_kernel(const float* __restrict__ scores,
+                                  const float* __restrict__ V,
+                                  float* __restrict__ output,
+                                  int batch_heads, int seq_len, int head_dim) {
+    int bh = blockIdx.z;
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if (bh >= batch_heads || row >= seq_len || col >= head_dim) return;
+    
+    const float* score_ptr = scores + (size_t)bh * seq_len * seq_len + (size_t)row * seq_len;
+    const float* v_base = V + (size_t)bh * seq_len * head_dim;
+    
+    float sum = 0.0f;
+    for (int s = 0; s < seq_len; s++) {
+        sum += score_ptr[s] * v_base[(size_t)s * head_dim + col];
+    }
+    
+    output[(size_t)bh * seq_len * head_dim + (size_t)row * head_dim + col] = sum;
+}
+
+// Host function to launch batched attention
+void launch_batched_attention(const Tensor& Q, const Tensor& K, const Tensor& V,
+                              Tensor& output, float scale, int batch_heads, int seq_len, int head_dim) {
+    // Q @ K^T with causal masking
+    Tensor scores({(size_t)batch_heads, (size_t)seq_len, (size_t)seq_len});
+    
+    dim3 block_qk(16, 16);
+    dim3 grid_qk((seq_len + 15) / 16, (seq_len + 15) / 16, batch_heads);
+    batched_qk_kernel<<<grid_qk, block_qk>>>(Q.data(), K.data(), scores.data(),
+                                              batch_heads, seq_len, head_dim, scale);
+    
+    // Softmax
+    int softmax_threads = 256;
+    while (softmax_threads < seq_len && softmax_threads < 1024) softmax_threads *= 2;
+    if (softmax_threads > 1024) softmax_threads = 1024;
+    
+    dim3 grid_softmax(seq_len, batch_heads);
+    size_t smem_size = softmax_threads * sizeof(float);
+    batched_softmax_kernel<<<grid_softmax, softmax_threads, smem_size>>>(scores.data(),
+                                                                          batch_heads, seq_len);
+    
+    // scores @ V
+    dim3 block_sv(16, 16);
+    dim3 grid_sv((head_dim + 15) / 16, (seq_len + 15) / 16, batch_heads);
+    batched_sv_kernel<<<grid_sv, block_sv>>>(scores.data(), V.data(), output.data(),
+                                              batch_heads, seq_len, head_dim);
+}
+
 // [ShortConv] Add Bias
 __global__ void add_bias_flat_kernel(float* t, const float* bias, int dim) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -879,25 +1015,10 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     float scale = 1.0f / std::sqrt((float)HEAD_DIM);
     Tensor attn_output({batch, local_num_q_heads, seq_len, HEAD_DIM});
     
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t h = 0; h < local_num_q_heads; h++) {
-            size_t offset_q = (b * local_num_q_heads + h) * seq_len * HEAD_DIM;
-            Tensor q_head({seq_len, HEAD_DIM}, q.data() + offset_q, false);
-            Tensor k_head({seq_len, HEAD_DIM}, k_repeated.data() + offset_q, false);
-            
-            Tensor scores({seq_len, seq_len});
-            tensor_ops::matmul_transposed(q_head, k_head, scores);
-            tensor_ops::mul_scalar(scores, scale, scores);
-            
-            launch_causal_mask(scores);
-            Tensor attn_weights({seq_len, seq_len});
-            tensor_ops::softmax(scores, attn_weights, -1);
-            
-            Tensor v_head({seq_len, HEAD_DIM}, v_repeated.data() + offset_q, false);
-            Tensor out_head({seq_len, HEAD_DIM}, attn_output.data() + offset_q, false);
-            tensor_ops::matmul(attn_weights, v_head, out_head);
-        }
-    }
+    // Batched attention: all batch*heads computed in parallel
+    int batch_heads = batch * local_num_q_heads;
+    launch_batched_attention(q, k_repeated, v_repeated, attn_output, scale, 
+                             batch_heads, seq_len, HEAD_DIM);
     
     Tensor attn_permuted({batch, seq_len, local_num_q_heads, HEAD_DIM});
     launch_permute_0213(attn_output, attn_permuted);
