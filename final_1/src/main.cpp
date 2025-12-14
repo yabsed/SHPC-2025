@@ -12,9 +12,13 @@
 #include <cstdlib>
 #include <unistd.h>
 
+extern MPI_Comm g_tp_comm;
+
 static int num_samples = 1;
 static bool run_validation = false;
 static bool run_warmup = false;
+
+MPI_Comm g_tp_comm = MPI_COMM_WORLD;
 
 double get_time() {
   struct timespec tv;
@@ -128,6 +132,18 @@ int main(int argc, char* argv[]) {
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
     CHECK_CUDA(cudaSetDevice(local_rank % device_count));
+
+    int tp_rank = 0, tp_size = 1;
+    MPI_Comm_rank(g_tp_comm, &tp_rank);
+    MPI_Comm_size(g_tp_comm, &tp_size);
+
+    int dev = -1;
+    cudaDeviceProp prop;
+    CHECK_CUDA(cudaGetDevice(&dev));
+    CHECK_CUDA(cudaGetDeviceProperties(&prop, dev));
+    fprintf(stdout, "[rank %d/%d] local_rank=%d gpu=%d (%s) tp_rank=%d/%d\n",
+            mpi_rank, mpi_size, local_rank, dev, prop.name, tp_rank, tp_size);
+    fflush(stdout);
 
     parse_args(argc, argv);
     

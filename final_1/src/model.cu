@@ -13,6 +13,8 @@
 
 #include <cmath>
 
+extern MPI_Comm g_tp_comm;
+
 // Global model loader (definition)
 std::unique_ptr<ModelLoader> g_model_loader;
 
@@ -299,13 +301,13 @@ void tensor_allreduce_sum(Tensor& t, int rank, int world_size) {
                           !(disable_cuda_aware && std::strcmp(disable_cuda_aware, "0") != 0);
 
     if (use_cuda_aware && count <= (size_t)INT_MAX) {
-        int rc = MPI_Allreduce(MPI_IN_PLACE, t.data(), (int)count, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+        int rc = MPI_Allreduce(MPI_IN_PLACE, t.data(), (int)count, MPI_FLOAT, MPI_SUM, g_tp_comm);
         if (rc == MPI_SUCCESS) return;
     }
 
     std::vector<float> host_buffer(count);
     CHECK_CUDA(cudaMemcpy(host_buffer.data(), t.data(), count * sizeof(float), cudaMemcpyDeviceToHost));
-    MPI_Allreduce(MPI_IN_PLACE, host_buffer.data(), (int)count, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, host_buffer.data(), (int)count, MPI_FLOAT, MPI_SUM, g_tp_comm);
     CHECK_CUDA(cudaMemcpy(t.data(), host_buffer.data(), count * sizeof(float), cudaMemcpyHostToDevice));
 }
 
@@ -315,8 +317,8 @@ void tensor_allreduce_sum(Tensor& t, int rank, int world_size) {
 
 // MLP Implementation
 MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file) {
-    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank_);
-    MPI_Comm_size(MPI_COMM_WORLD, &mpi_world_size_);
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
     
     w1_ = load_and_slice_tensor(w1_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
     w3_ = load_and_slice_tensor(w3_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
@@ -374,8 +376,8 @@ void MLP::forward(const Tensor& x, Tensor& y) {
 
 // SparseMoeBlock Implementation
 SparseMoeBlock::SparseMoeBlock(int layer_idx) {
-    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank_);
-    MPI_Comm_size(MPI_COMM_WORLD, &mpi_world_size_);
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
 
     std::stringstream ss;
     ss << "layers." << layer_idx << ".feed_forward.gate.weight";
@@ -532,8 +534,8 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
 
 // Attention Implementation
 Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
-    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank_);
-    MPI_Comm_size(MPI_COMM_WORLD, &mpi_world_size_);
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
 
     std::stringstream ss_q, ss_k, ss_v, ss_o, ss_q_ln, ss_k_ln;
     ss_q << "layers." << layer_idx << ".self_attn.q_proj.weight";
@@ -638,8 +640,8 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
 
 // ShortConv Implementation
 ShortConv::ShortConv(int layer_idx) : layer_idx_(layer_idx) {
-    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank_);
-    MPI_Comm_size(MPI_COMM_WORLD, &mpi_world_size_);
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
 
     std::stringstream ss_conv, ss_in, ss_out;
     ss_conv << "layers." << layer_idx << ".conv.conv.weight";
@@ -764,8 +766,8 @@ void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin
 
 // LFM2Model Implementation
 LFM2Model::LFM2Model(const std::string& model_file) {
-    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank_);
-    MPI_Comm_size(MPI_COMM_WORLD, &mpi_world_size_);
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
 
     if (mpi_rank_ == 0) std::cout << "Loading LFM2-8B-A1B model from " << model_file << std::endl;
     
