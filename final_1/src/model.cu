@@ -28,52 +28,36 @@ std::unique_ptr<ModelLoader> g_model_loader;
 __global__ void embedding_lookup_kernel(const float* __restrict__ embed,
                                        const int* __restrict__ ids,
                                        float* __restrict__ out,
-                                       int total_tokens,
-                                       int hidden) {
-    int token = (int)blockIdx.x;
+                                       int total_tokens, int hidden) {
+    int token = blockIdx.x;
     if (token >= total_tokens) return;
 
-    int tid = (int)threadIdx.x;
-    int token_id = ids[token];
+    const float* src = embed + (size_t)ids[token] * hidden;
+    float* dst = out + (size_t)token * hidden;
 
-    const float* src = embed + (size_t)token_id * (size_t)hidden;
-    float* dst = out + (size_t)token * (size_t)hidden;
-
-    int h4 = (hidden / 4) * 4;
-    for (int i = tid * 4; i < h4; i += (int)blockDim.x * 4) {
-        float4 v = *reinterpret_cast<const float4*>(src + i);
-        *reinterpret_cast<float4*>(dst + i) = v;
-    }
-    for (int i = h4 + tid; i < hidden; i += (int)blockDim.x) {
+    for (int i = threadIdx.x * 4; i < (hidden / 4) * 4; i += blockDim.x * 4)
+        *reinterpret_cast<float4*>(dst + i) = *reinterpret_cast<const float4*>(src + i);
+    for (int i = (hidden / 4) * 4 + threadIdx.x; i < hidden; i += blockDim.x)
         dst[i] = src[i];
-    }
 }
 
 // [Last Token] Gather last hidden state for each batch element: last is (batch, hidden)
 __global__ void gather_last_token_kernel(const float* __restrict__ normed,
                                         float* __restrict__ last,
-                                        int batch,
-                                        int seq_len,
-                                        int hidden) {
-    int b = (int)blockIdx.x;
+                                        int batch, int seq_len, int hidden) {
+    int b = blockIdx.x;
     if (b >= batch) return;
 
-    int tid = (int)threadIdx.x;
-    const float* src = normed + ((size_t)b * (size_t)seq_len + (size_t)(seq_len - 1)) * (size_t)hidden;
-    float* dst = last + (size_t)b * (size_t)hidden;
+    const float* src = normed + ((size_t)b * seq_len + seq_len - 1) * hidden;
+    float* dst = last + (size_t)b * hidden;
 
-    int h4 = (hidden / 4) * 4;
-    for (int i = tid * 4; i < h4; i += (int)blockDim.x * 4) {
-        float4 v = *reinterpret_cast<const float4*>(src + i);
-        *reinterpret_cast<float4*>(dst + i) = v;
-    }
-    for (int i = h4 + tid; i < hidden; i += (int)blockDim.x) {
+    for (int i = threadIdx.x * 4; i < (hidden / 4) * 4; i += blockDim.x * 4)
+        *reinterpret_cast<float4*>(dst + i) = *reinterpret_cast<const float4*>(src + i);
+    for (int i = (hidden / 4) * 4 + threadIdx.x; i < hidden; i += blockDim.x)
         dst[i] = src[i];
-    }
 }
 
-// [MoE Routing]: compute top-k expert indices/weights per token on GPU.
-// This removes the major bottleneck of D2H router logits + CPU partial_sort.
+// [MoE Routing]: compute top-k expert indices/weights per token on GPU
 __global__ void moe_topk_route_kernel(const float* __restrict__ router_logits,
                                       const float* __restrict__ expert_bias,
                                       int num_tokens,
@@ -83,114 +67,72 @@ __global__ void moe_topk_route_kernel(const float* __restrict__ router_logits,
     if (token >= num_tokens) return;
 
     int e = threadIdx.x;
-    __shared__ float sh_score[NUM_EXPERTS];
-    __shared__ float sh_weight[NUM_EXPERTS];
+    __shared__ float sh_score[NUM_EXPERTS], sh_weight[NUM_EXPERTS];
 
-    if (e < (int)NUM_EXPERTS) {
-        float logit = router_logits[token * (int)NUM_EXPERTS + e];
-        // sigmoid(logit)
-        float w = 1.0f / (1.0f + __expf(-logit));
-        float score = w;
-        if (expert_bias != nullptr && USE_EXPERT_BIAS) {
-            score += expert_bias[e];
-        }
-        sh_score[e] = score;
+    if (e < NUM_EXPERTS) {
+        float w = 1.0f / (1.0f + __expf(-router_logits[token * NUM_EXPERTS + e]));
+        sh_score[e] = w + (expert_bias && USE_EXPERT_BIAS ? expert_bias[e] : 0.0f);
         sh_weight[e] = w;
     }
     __syncthreads();
 
-    if (e == 0) {
-        int out_base = token * (int)NUM_EXPERTS_PER_TOK;
-        float selected_w[NUM_EXPERTS_PER_TOK];
+    if (e != 0) return;
 
-        // Select top-k by score (k is small, NUM_EXPERTS is small).
-        #pragma unroll
-        for (int k = 0; k < (int)NUM_EXPERTS_PER_TOK; k++) {
-            float best = -1e20f;
-            int best_i = 0;
-            for (int i = 0; i < (int)NUM_EXPERTS; i++) {
-                float s = sh_score[i];
-                if (s > best) {
-                    best = s;
-                    best_i = i;
-                }
-            }
-            topk_indices[out_base + k] = best_i;
-            selected_w[k] = sh_weight[best_i];
-            sh_score[best_i] = -1e20f; // remove
-        }
+    int out_base = token * NUM_EXPERTS_PER_TOK;
+    float selected_w[NUM_EXPERTS_PER_TOK];
 
-        if (NORM_TOPK_PROB) {
-            float sum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < (int)NUM_EXPERTS_PER_TOK; k++) sum += selected_w[k];
-            if (sum > 1e-6f) {
-                #pragma unroll
-                for (int k = 0; k < (int)NUM_EXPERTS_PER_TOK; k++) selected_w[k] /= sum;
-            }
-        }
-
-        #pragma unroll
-        for (int k = 0; k < (int)NUM_EXPERTS_PER_TOK; k++) {
-            topk_weights[out_base + k] = selected_w[k] * ROUTED_SCALING_FACTOR;
-        }
+    #pragma unroll
+    for (int k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
+        int best_i = 0;
+        float best = sh_score[0];
+        for (int i = 1; i < NUM_EXPERTS; i++)
+            if (sh_score[i] > best) { best = sh_score[i]; best_i = i; }
+        topk_indices[out_base + k] = best_i;
+        selected_w[k] = sh_weight[best_i];
+        sh_score[best_i] = -1e20f;
     }
+
+    if (NORM_TOPK_PROB) {
+        float sum = 0.0f;
+        for (int k = 0; k < NUM_EXPERTS_PER_TOK; k++) sum += selected_w[k];
+        if (sum > 1e-6f)
+            for (int k = 0; k < NUM_EXPERTS_PER_TOK; k++) selected_w[k] /= sum;
+    }
+
+    for (int k = 0; k < NUM_EXPERTS_PER_TOK; k++)
+        topk_weights[out_base + k] = selected_w[k] * ROUTED_SCALING_FACTOR;
 }
 
-// [MoE Gather]: Collect tokens assigned to specific experts
+// [MoE Gather/Scatter]
 __global__ void gather_moe_input_kernel(const float* x, float* sorted_x, const int* map_indices, 
-                                        int num_total_assignments, int hidden_size) {
+                                        int num_assignments, int hidden) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_total_assignments * hidden_size) return;
-
-    int row = idx / hidden_size;     // Row in sorted_x
-    int col = idx % hidden_size;     // Hidden dimension
-    
-    int src_row = map_indices[row];  // Row in original x
-    
-    sorted_x[idx] = x[src_row * hidden_size + col];
+    if (idx >= num_assignments * hidden) return;
+    sorted_x[idx] = x[map_indices[idx / hidden] * hidden + idx % hidden];
 }
 
-// [MoE Scatter]: Accumulate expert outputs back to original positions
 __global__ void scatter_moe_output_kernel(const float* sorted_output, float* y, 
                                           const int* map_indices, const float* weights,
-                                          int num_total_assignments, int hidden_size) {
+                                          int num_assignments, int hidden) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_total_assignments * hidden_size) return;
-
-    int row = idx / hidden_size;
-    int col = idx % hidden_size;
-
-    int dest_row = map_indices[row]; // Row in y
-    float weight = weights[row];     // Routing weight
-    
-    float val = sorted_output[idx] * weight;
-
-    // Use atomicAdd because multiple experts might contribute to the same token
-    atomicAdd(&y[dest_row * hidden_size + col], val);
+    if (idx >= num_assignments * hidden) return;
+    int row = idx / hidden;
+    atomicAdd(&y[map_indices[row] * hidden + idx % hidden], sorted_output[idx] * weights[row]);
 }
 
-// [MoE Sort]: Count experts
-__global__ void compute_expert_counts_kernel(const int* topk_indices, int* expert_counts, int num_assignments) {
+// [MoE Sort]
+__global__ void compute_expert_counts_kernel(const int* topk_indices, int* expert_counts, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_assignments) return;
-    
-    int expert_idx = topk_indices[idx];
-    atomicAdd(&expert_counts[expert_idx], 1);
+    if (idx < n) atomicAdd(&expert_counts[topk_indices[idx]], 1);
 }
 
-// [MoE Sort]: Scatter indices to sorted position
 __global__ void scatter_moe_index_kernel(const int* topk_indices, const float* topk_weights,
                                          int* map_indices, float* sorted_weights,
-                                         int* expert_write_pos, int num_assignments, int num_experts_per_tok) {
+                                         int* expert_write_pos, int n, int k) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_assignments) return;
-    
-    int expert_idx = topk_indices[idx];
-    int pos = atomicAdd(&expert_write_pos[expert_idx], 1);
-    
-    // map_indices stores the original token index
-    map_indices[pos] = idx / num_experts_per_tok;
+    if (idx >= n) return;
+    int pos = atomicAdd(&expert_write_pos[topk_indices[idx]], 1);
+    map_indices[pos] = idx / k;
     sorted_weights[pos] = topk_weights[idx];
 }
 
@@ -198,27 +140,15 @@ __global__ void scatter_moe_index_kernel(const int* topk_indices, const float* t
 __global__ void permute_0213_kernel(const float* src, float* dst, int B, int S, int H, int D) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= B * S * H * D) return;
-    
-    int d = idx % D;
-    int temp = idx / D;
-    int h = temp % H;
-    temp /= H;
-    int s = temp % S;
-    int b = temp / S;
-    
-    int dst_idx = ((b * H + h) * S + s) * D + d;
-    dst[dst_idx] = src[idx];
+    int d = idx % D, h = (idx / D) % H, s = (idx / D / H) % S, b = idx / D / H / S;
+    dst[((b * H + h) * S + s) * D + d] = src[idx];
 }
 
 // [Attention] Causal Mask
 __global__ void causal_mask_kernel(float* scores, int seq_len) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= seq_len * seq_len) return;
-    
-    int c = idx % seq_len;
-    int r = idx / seq_len;
-    
-    if (c > r) scores[idx] = -INFINITY;
+    if (idx < seq_len * seq_len && (idx % seq_len) > (idx / seq_len))
+        scores[idx] = -INFINITY;
 }
 
 // ============================================================================
@@ -606,89 +536,56 @@ __global__ void add_bias_flat_kernel(float* t, const float* bias, int dim) {
 __global__ void transpose_021_kernel(const float* src, float* dst, int B, int D1, int D2) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= B * D1 * D2) return;
-    
-    int d2 = idx % D2;
-    int temp = idx / D2;
-    int d1 = temp % D1;
-    int b = temp / D1;
-    
-    int dst_idx = (b * D2 * D1) + (d2 * D1) + d1;
-    dst[dst_idx] = src[idx];
+    int d2 = idx % D2, d1 = (idx / D2) % D1, b = idx / D2 / D1;
+    dst[(b * D2 + d2) * D1 + d1] = src[idx];
 }
 
 // [ShortConv] Split and Gate
 __global__ void short_conv_split_gate_kernel(const float* BCx, float* B, float* C, float* gate, float* Bx, 
                                              int batch, int hidden, int seq) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = batch * hidden * seq;
-    if (idx >= total) return;
+    if (idx >= batch * hidden * seq) return;
     
-    int s = idx % seq;
-    int temp = idx / seq;
-    int h = temp % hidden;
-    // int b = temp / hidden; // Unused but part of index logic
+    int s = idx % seq, h = (idx / seq) % hidden, b = idx / seq / hidden;
+    int base = b * 3 * hidden * seq;
     
-    // BCx is (B, 3H, S). B, C, Gate, Bx are (B, H, S)
-    // Strides match logic in CPU version, adapted for flat array
-    // BCx layout: [Batch][3*Hidden][Seq]
+    float vB = BCx[base + h * seq + s];
+    float vC = BCx[base + (h + hidden) * seq + s];
+    float vG = BCx[base + (h + 2*hidden) * seq + s];
     
-    // Reverse engineer flat index to (b, h, s) for output
-    // idx = b * H * S + h * S + s
-    int b = idx / (hidden * seq);
-    
-    // Offsets in BCx
-    int b_offset = b * 3 * hidden * seq;
-    int idx_B = b_offset + h * seq + s;
-    int idx_C = b_offset + (h + hidden) * seq + s;
-    int idx_G = b_offset + (h + 2*hidden) * seq + s;
-    
-    float val_B = BCx[idx_B];
-    float val_C = BCx[idx_C];
-    float val_G = BCx[idx_G];
-    
-    B[idx] = val_B;
-    C[idx] = val_C;
-    gate[idx] = val_G;
-    Bx[idx] = val_B * val_G; // Element-wise mul
+    B[idx] = vB; C[idx] = vC; gate[idx] = vG; Bx[idx] = vB * vG;
 }
 
 // ============================================================================
 // Kernel Launch Wrappers
 // ============================================================================
 
+#define LAUNCH_1D(kernel, n, ...) kernel<<<((n) + 255)/256, 256, 0, stream>>>(__VA_ARGS__)
+
 void launch_permute_0213(const Tensor& src, Tensor& dst, cudaStream_t stream = 0) {
-    int B = src.shape()[0];
-    int S = src.shape()[1];
-    int H = src.shape()[2];
-    int D = src.shape()[3];
-    int total = B * S * H * D;
-    permute_0213_kernel<<<(total + 255)/256, 256, 0, stream>>>(src.data(), dst.data(), B, S, H, D);
+    int total = src.shape()[0] * src.shape()[1] * src.shape()[2] * src.shape()[3];
+    LAUNCH_1D(permute_0213_kernel, total, src.data(), dst.data(),
+              src.shape()[0], src.shape()[1], src.shape()[2], src.shape()[3]);
 }
 
 void launch_causal_mask(Tensor& scores, cudaStream_t stream = 0) {
-    int seq_len = scores.shape()[0];
-    causal_mask_kernel<<<(seq_len * seq_len + 255)/256, 256, 0, stream>>>(scores.data(), seq_len);
+    int n = scores.shape()[0] * scores.shape()[0];
+    LAUNCH_1D(causal_mask_kernel, n, scores.data(), (int)scores.shape()[0]);
 }
 
 void launch_add_bias_flat(Tensor& t, const Tensor& bias, cudaStream_t stream = 0) {
-    size_t total = t.size();
-    size_t dim = bias.size();
-    add_bias_flat_kernel<<<(total + 255)/256, 256, 0, stream>>>(t.data(), bias.data(), dim);
+    LAUNCH_1D(add_bias_flat_kernel, (int)t.size(), t.data(), bias.data(), (int)bias.size());
 }
 
 void launch_transpose_021(const Tensor& src, Tensor& dst, int d1, int d2, cudaStream_t stream = 0) {
-    size_t total = src.size();
-    int batch = total / (d1 * d2);
-    transpose_021_kernel<<<(total + 255)/256, 256, 0, stream>>>(src.data(), dst.data(), batch, d1, d2);
+    int batch = src.size() / (d1 * d2);
+    LAUNCH_1D(transpose_021_kernel, (int)src.size(), src.data(), dst.data(), batch, d1, d2);
 }
 
 void launch_short_conv_split_gate(const Tensor& BCx, Tensor& B, Tensor& C, Tensor& x_gate, Tensor& Bx, cudaStream_t stream = 0) {
-    int batch = B.shape()[0];
-    int hidden = B.shape()[1];
-    int seq = B.shape()[2];
-    int total = batch * hidden * seq;
-    short_conv_split_gate_kernel<<<(total+255)/256, 256, 0, stream>>>(BCx.data(), B.data(), C.data(), x_gate.data(), Bx.data(),
-                                                           batch, hidden, seq);
+    int total = B.shape()[0] * B.shape()[1] * B.shape()[2];
+    LAUNCH_1D(short_conv_split_gate_kernel, total, BCx.data(), B.data(), C.data(), x_gate.data(), Bx.data(),
+              B.shape()[0], B.shape()[1], B.shape()[2]);
 }
 
 // ============================================================================

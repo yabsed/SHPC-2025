@@ -266,96 +266,40 @@ __global__ void matmul_tiled_kernel(const float* __restrict__ A,
 }
 
 // ============================================================================
-// 3. Vectorized Element-wise Kernels (with ILP)
+// 3. Vectorized Element-wise Kernels
 // ============================================================================
 
-__global__ void add_kernel_vec(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ c, size_t n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int vec_idx = idx * 4;
-    
-    if (vec_idx + 3 < n) {
-        float4 va = FETCH_FLOAT4(a[vec_idx]);
-        float4 vb = FETCH_FLOAT4(b[vec_idx]);
-        float4 vc;
-        vc.x = va.x + vb.x;
-        vc.y = va.y + vb.y;
-        vc.z = va.z + vb.z;
-        vc.w = va.w + vb.w;
-        STORE_FLOAT4(c[vec_idx], vc);
-    } else {
-        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) c[i] = a[i] + b[i];
-    }
+#define VEC_KERNEL_BINARY(name, op) \
+__global__ void name##_kernel_vec(const float* a, const float* b, float* c, size_t n) { \
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4; \
+    if (idx + 3 < n) { \
+        float4 va = FETCH_FLOAT4(a[idx]), vb = FETCH_FLOAT4(b[idx]); \
+        STORE_FLOAT4(c[idx], make_float4(va.x op vb.x, va.y op vb.y, va.z op vb.z, va.w op vb.w)); \
+    } else for (int i = idx; i < n && i < idx + 4; i++) c[i] = a[i] op b[i]; \
 }
 
-__global__ void add_scalar_kernel_vec(const float* a, float b, float* c, size_t n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int vec_idx = idx * 4;
-
-    if (vec_idx + 3 < n) {
-        float4 va = FETCH_FLOAT4(a[vec_idx]);
-        float4 vc;
-        vc.x = va.x + b;
-        vc.y = va.y + b;
-        vc.z = va.z + b;
-        vc.w = va.w + b;
-        STORE_FLOAT4(c[vec_idx], vc);
-    } else {
-        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) c[i] = a[i] + b;
-    }
+#define VEC_KERNEL_SCALAR(name, op) \
+__global__ void name##_scalar_kernel_vec(const float* a, float b, float* c, size_t n) { \
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4; \
+    if (idx + 3 < n) { \
+        float4 va = FETCH_FLOAT4(a[idx]); \
+        STORE_FLOAT4(c[idx], make_float4(va.x op b, va.y op b, va.z op b, va.w op b)); \
+    } else for (int i = idx; i < n && i < idx + 4; i++) c[i] = a[i] op b; \
 }
 
-__global__ void mul_kernel_vec(const float* a, const float* b, float* c, size_t n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int vec_idx = idx * 4;
-    if (vec_idx + 3 < n) {
-        float4 va = FETCH_FLOAT4(a[vec_idx]);
-        float4 vb = FETCH_FLOAT4(b[vec_idx]);
-        float4 vc;
-        vc.x = va.x * vb.x;
-        vc.y = va.y * vb.y;
-        vc.z = va.z * vb.z;
-        vc.w = va.w * vb.w;
-        STORE_FLOAT4(c[vec_idx], vc);
-    } else {
-        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) c[i] = a[i] * b[i];
-    }
-}
-
-__global__ void mul_scalar_kernel_vec(const float* a, float b, float* c, size_t n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int vec_idx = idx * 4;
-    if (vec_idx + 3 < n) {
-        float4 va = FETCH_FLOAT4(a[vec_idx]);
-        float4 vc;
-        vc.x = va.x * b;
-        vc.y = va.y * b;
-        vc.z = va.z * b;
-        vc.w = va.w * b;
-        STORE_FLOAT4(c[vec_idx], vc);
-    } else {
-        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) c[i] = a[i] * b;
-    }
-}
+VEC_KERNEL_BINARY(add, +)
+VEC_KERNEL_SCALAR(add, +)
+VEC_KERNEL_BINARY(mul, *)
+VEC_KERNEL_SCALAR(mul, *)
 
 __global__ void silu_kernel_vec(const float* x, float* y, size_t n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int vec_idx = idx * 4;
-    
-    if (vec_idx + 3 < n) {
-        float4 vx = FETCH_FLOAT4(x[vec_idx]);
-        float4 vy;
-        // Approximation using fast math implicitly or explicitly
-        vy.x = vx.x / (1.0f + expf(-vx.x));
-        vy.y = vx.y / (1.0f + expf(-vx.y));
-        vy.z = vx.z / (1.0f + expf(-vx.z));
-        vy.w = vx.w / (1.0f + expf(-vx.w));
-        STORE_FLOAT4(y[vec_idx], vy);
-    } else {
-        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) {
-            float val = x[i];
-            y[i] = val / (1.0f + expf(-val));
-        }
-    }
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        float4 vx = FETCH_FLOAT4(x[idx]);
+        STORE_FLOAT4(y[idx], make_float4(
+            vx.x / (1.0f + expf(-vx.x)), vx.y / (1.0f + expf(-vx.y)),
+            vx.z / (1.0f + expf(-vx.z)), vx.w / (1.0f + expf(-vx.w))));
+    } else for (int i = idx; i < n && i < idx + 4; i++) y[i] = x[i] / (1.0f + expf(-x[i]));
 }
 
 __global__ void sigmoid_kernel(const float* x, float* y, size_t n) {
@@ -465,106 +409,64 @@ __global__ void compute_rope_kernel(int head_dim, size_t max_seq_len, float thet
     if (pos >= max_seq_len) return;
 
     for (int i = 0; i < head_dim / 2; i++) {
-        float freq = 1.0f / powf(theta, (float)(2 * i) / head_dim);
-        float angle = pos * freq;
-        int idx1 = pos * head_dim + i;
-        int idx2 = pos * head_dim + i + head_dim / 2;
-        float c = cosf(angle);
-        float s = sinf(angle);
-        cos[idx1] = c; cos[idx2] = c;
-        sin[idx1] = s; sin[idx2] = s;
+        float angle = pos / powf(theta, (float)(2 * i) / head_dim);
+        float c = cosf(angle), s = sinf(angle);
+        cos[pos * head_dim + i] = c; cos[pos * head_dim + i + head_dim/2] = c;
+        sin[pos * head_dim + i] = s; sin[pos * head_dim + i + head_dim/2] = s;
     }
 }
 
 __global__ void apply_rope_kernel(float* q, float* k, const float* cos, const float* sin,
-                                  int batch, int num_q_heads, int num_kv_heads, 
-                                  int seq_len, int head_dim) {
-    int total_q = batch * num_q_heads * seq_len * (head_dim / 2);
-    int total_k = batch * num_kv_heads * seq_len * (head_dim / 2);
+                                  int batch, int num_q_heads, int num_kv_heads, int seq_len, int head_dim) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int half_dim = head_dim / 2;
+    size_t total_q = (size_t)batch * num_q_heads * seq_len * half_dim;
+    size_t total_k = (size_t)batch * num_kv_heads * seq_len * half_dim;
 
     if (idx < total_q) {
-        int d = idx % half_dim;
-        int rem = idx / half_dim;
-        int s = rem % seq_len;
-        rem /= seq_len;
-        int h = rem % num_q_heads;
-        int b = rem / num_q_heads;
-        
-        int idx_base = ((b * num_q_heads + h) * seq_len + s) * head_dim;
-        int idx1 = idx_base + d;
-        int idx2 = idx_base + d + half_dim;
-        
-        float q1 = q[idx1];
-        float q2 = q[idx2];
-        float c = cos[s * head_dim + d];
-        float s_val = sin[s * head_dim + d];
-        
-        q[idx1] = q1 * c - q2 * s_val;
-        q[idx2] = q2 * c + q1 * s_val;
+        int d = idx % half_dim, s = (idx / half_dim) % seq_len;
+        int h = (idx / half_dim / seq_len) % num_q_heads, b = idx / half_dim / seq_len / num_q_heads;
+        int base = ((b * num_q_heads + h) * seq_len + s) * head_dim;
+        float c = cos[s * head_dim + d], sv = sin[s * head_dim + d];
+        float q1 = q[base + d], q2 = q[base + d + half_dim];
+        q[base + d] = q1 * c - q2 * sv;
+        q[base + d + half_dim] = q2 * c + q1 * sv;
     }
-    
     if (idx < total_k) {
-        int d = idx % half_dim;
-        int rem = idx / half_dim;
-        int s = rem % seq_len;
-        rem /= seq_len;
-        int h = rem % num_kv_heads;
-        int b = rem / num_kv_heads;
-        
-        int idx_base = ((b * num_kv_heads + h) * seq_len + s) * head_dim;
-        int idx1 = idx_base + d;
-        int idx2 = idx_base + d + half_dim;
-        
-        float k1 = k[idx1];
-        float k2 = k[idx2];
-        float c = cos[s * head_dim + d];
-        float s_val = sin[s * head_dim + d];
-        
-        k[idx1] = k1 * c - k2 * s_val;
-        k[idx2] = k2 * c + k1 * s_val;
+        int d = idx % half_dim, s = (idx / half_dim) % seq_len;
+        int h = (idx / half_dim / seq_len) % num_kv_heads, b = idx / half_dim / seq_len / num_kv_heads;
+        int base = ((b * num_kv_heads + h) * seq_len + s) * head_dim;
+        float c = cos[s * head_dim + d], sv = sin[s * head_dim + d];
+        float k1 = k[base + d], k2 = k[base + d + half_dim];
+        k[base + d] = k1 * c - k2 * sv;
+        k[base + d + half_dim] = k2 * c + k1 * sv;
     }
 }
 
 __global__ void repeat_kv_kernel(const float* x, float* y, 
                                  int batch, int num_kv_heads, int n_rep, int seq_len, int head_dim) {
-    size_t total_elements = batch * num_kv_heads * n_rep * seq_len * head_dim;
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)batch * num_kv_heads * n_rep * seq_len * head_dim;
+    if (idx >= total) return;
     
-    if (idx < total_elements) {
-        int d = idx % head_dim;
-        size_t rem = idx / head_dim;
-        int s = rem % seq_len;
-        rem /= seq_len;
-        int r = rem % n_rep;
-        int h = (rem / n_rep) % num_kv_heads;
-        int b = rem / (n_rep * num_kv_heads);
-        
-        size_t in_idx = ((b * num_kv_heads + h) * seq_len + s) * head_dim + d;
-        y[idx] = x[in_idx];
-    }
+    int d = idx % head_dim;
+    size_t rem = idx / head_dim;
+    int s = rem % seq_len, r = (rem / seq_len) % n_rep;
+    int h = (rem / seq_len / n_rep) % num_kv_heads, b = rem / seq_len / n_rep / num_kv_heads;
+    y[idx] = x[((b * num_kv_heads + h) * seq_len + s) * head_dim + d];
 }
 
 __global__ void causal_conv1d_kernel(const float* x, const float* weight, const float* bias, float* y,
                                      int batch, int channels, int seq_len, int kernel_size) {
-    int s = blockIdx.x * blockDim.x + threadIdx.x;
-    int c = blockIdx.y;
-    int b = blockIdx.z;
+    int s = blockIdx.x * blockDim.x + threadIdx.x, c = blockIdx.y, b = blockIdx.z;
+    if (s >= seq_len) return;
     
-    if (s < seq_len) {
-        float sum = 0.0f;
-        for (int k = 0; k < kernel_size; k++) {
-            int input_pos = s - (kernel_size - 1) + k;
-            if (input_pos >= 0) {
-                float x_val = x[(b * channels + c) * seq_len + input_pos];
-                float w_val = weight[c * kernel_size + k];
-                sum += x_val * w_val;
-            }
-        }
-        if (bias != nullptr) sum += bias[c];
-        y[(b * channels + c) * seq_len + s] = sum;
+    float sum = bias ? bias[c] : 0.0f;
+    for (int k = 0; k < kernel_size; k++) {
+        int pos = s - (kernel_size - 1) + k;
+        if (pos >= 0) sum += x[(b * channels + c) * seq_len + pos] * weight[c * kernel_size + k];
     }
+    y[(b * channels + c) * seq_len + s] = sum;
 }
 
 // ============================================================================
@@ -574,128 +476,58 @@ __global__ void causal_conv1d_kernel(const float* x, const float* weight, const 
 namespace tensor_ops {
 
 void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
-    int M = a.size(0);
-    int K = a.size(1);
-    int N = b.size(1);
-    
-    dim3 block(TILE_SIZE, TILE_SIZE);
-    dim3 grid(CEIL_DIV(N, TILE_SIZE), CEIL_DIV(M, TILE_SIZE));
-    
+    int M = a.size(0), K = a.size(1), N = b.size(1);
+    dim3 block(TILE_SIZE, TILE_SIZE), grid(CEIL_DIV(N, TILE_SIZE), CEIL_DIV(M, TILE_SIZE));
     matmul_tiled_kernel<<<grid, block>>>(a.data(), b.data(), c.data(), M, K, N);
     CHECK_CUDA(cudaGetLastError());
 }
 
-// [MODIFIED] Uses High-Performance Tiled Kernel (128×128 tiles, 8×8 per thread)
 void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
-    int M = a.size(0);
-    int K = a.size(1);
-    int N = b.size(0); // b is (N, K)
-    
-    // Block: 16×16 = 256 threads, each computes 8×8 outputs
-    // Grid: covers M×N output with 128×128 tiles
-    dim3 dimBlock(16, 16);
-    dim3 dimGrid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
-    
-    matmul_transposed_tiled_kernel<<<dimGrid, dimBlock, 0, stream>>>(a.data(), b.data(), c.data(), M, K, N);
+    int M = a.size(0), K = a.size(1), N = b.size(0);
+    dim3 block(16, 16), grid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
+    matmul_transposed_tiled_kernel<<<grid, block, 0, stream>>>(a.data(), b.data(), c.data(), M, K, N);
     CHECK_CUDA(cudaGetLastError());
 }
 
-void add(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
-    size_t n = a.size();
-    int threads = 256;
-    int vec_n = CEIL_DIV(n, 4);
-    int blocks = CEIL_DIV(vec_n, threads);
-    add_kernel_vec<<<blocks, threads, 0, stream>>>(a.data(), b.data(), c.data(), n);
-}
+#define VEC_LAUNCH(kernel, n, ...) \
+    kernel<<<CEIL_DIV(CEIL_DIV(n, 4), 256), 256, 0, stream>>>(__VA_ARGS__, n)
 
-void add_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) {
-    size_t n = a.size();
-    int threads = 256;
-    int vec_n = CEIL_DIV(n, 4);
-    int blocks = CEIL_DIV(vec_n, threads);
-    add_scalar_kernel_vec<<<blocks, threads, 0, stream>>>(a.data(), b, c.data(), n);
-}
-
-void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
-    size_t n = a.size();
-    int threads = 256;
-    int vec_n = CEIL_DIV(n, 4);
-    int blocks = CEIL_DIV(vec_n, threads);
-    mul_kernel_vec<<<blocks, threads, 0, stream>>>(a.data(), b.data(), c.data(), n);
-}
-
-void mul_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) {
-    size_t n = a.size();
-    int threads = 256;
-    int vec_n = CEIL_DIV(n, 4);
-    int blocks = CEIL_DIV(vec_n, threads);
-    mul_scalar_kernel_vec<<<blocks, threads, 0, stream>>>(a.data(), b, c.data(), n);
-}
+void add(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(add_kernel_vec, a.size(), a.data(), b.data(), c.data()); }
+void add_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(add_scalar_kernel_vec, a.size(), a.data(), b, c.data()); }
+void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(mul_kernel_vec, a.size(), a.data(), b.data(), c.data()); }
+void mul_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(mul_scalar_kernel_vec, a.size(), a.data(), b, c.data()); }
+void silu(const Tensor& x, Tensor& y, cudaStream_t stream) { VEC_LAUNCH(silu_kernel_vec, x.size(), x.data(), y.data()); }
 
 void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream) {
-    size_t n = x.size();
-    int threads = 256;
-    int blocks = CEIL_DIV(n, threads);
-    sigmoid_kernel<<<blocks, threads, 0, stream>>>(x.data(), y.data(), n);
-}
-
-void silu(const Tensor& x, Tensor& y, cudaStream_t stream) {
-    size_t n = x.size();
-    int threads = 256;
-    int vec_n = CEIL_DIV(n, 4);
-    int blocks = CEIL_DIV(vec_n, threads);
-    silu_kernel_vec<<<blocks, threads, 0, stream>>>(x.data(), y.data(), n);
+    sigmoid_kernel<<<CEIL_DIV(x.size(), 256), 256, 0, stream>>>(x.data(), y.data(), x.size());
 }
 
 void softmax(const Tensor& x, Tensor& y, int dim, cudaStream_t stream) {
-    size_t outer_size = 1;
-    for (size_t i = 0; i < x.ndim() - 1; i++) outer_size *= x.size(i);
-    size_t inner_size = x.size(-1);
-    
-    int threads = 256;
-    while (threads < inner_size && threads < 1024) threads *= 2;
-    if (threads > 1024) threads = 1024;
-    
-    size_t shared_mem = threads * sizeof(float);
-    softmax_kernel<<<outer_size, threads, shared_mem, stream>>>(x.data(), y.data(), inner_size);
+    size_t outer = 1;
+    for (size_t i = 0; i < x.ndim() - 1; i++) outer *= x.size(i);
+    size_t inner = x.size(-1);
+    int threads = std::min(1024, (int)inner <= 256 ? 256 : (int)inner <= 512 ? 512 : 1024);
+    softmax_kernel<<<outer, threads, threads * sizeof(float), stream>>>(x.data(), y.data(), inner);
 }
 
 void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y, cudaStream_t stream) {
-    size_t outer_size = 1;
-    for (size_t i = 0; i < x.ndim() - 1; i++) outer_size *= x.size(i);
-    size_t hidden_size = x.size(-1);
-    
-    int threads = 256;
-    while (threads < hidden_size && threads < 1024) threads *= 2;
-    if (threads > 1024) threads = 1024;
-    
-    size_t shared_mem = threads * sizeof(float);
-    rms_norm_kernel<<<outer_size, threads, shared_mem, stream>>>(x.data(), weight.data(), eps, y.data(), hidden_size);
+    size_t outer = 1;
+    for (size_t i = 0; i < x.ndim() - 1; i++) outer *= x.size(i);
+    size_t hidden = x.size(-1);
+    int threads = std::min(1024, (int)hidden <= 256 ? 256 : (int)hidden <= 512 ? 512 : 1024);
+    rms_norm_kernel<<<outer, threads, threads * sizeof(float), stream>>>(x.data(), weight.data(), eps, y.data(), hidden);
 }
 
 void compute_rope_embeddings(size_t head_dim, size_t max_seq_len, float theta,
                              Tensor& cos, Tensor& sin, cudaStream_t stream) {
-    int threads = 256;
-    int blocks = CEIL_DIV(max_seq_len, threads);
-    compute_rope_kernel<<<blocks, threads, 0, stream>>>(head_dim, max_seq_len, theta, cos.data(), sin.data());
+    compute_rope_kernel<<<CEIL_DIV(max_seq_len, 256), 256, 0, stream>>>(head_dim, max_seq_len, theta, cos.data(), sin.data());
 }
 
 void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor& sin, cudaStream_t stream) {
-    size_t batch = q.size(0);
-    size_t num_q_heads = q.size(1);
-    size_t num_kv_heads = k.size(1);
-    size_t seq_len = q.size(2);
-    size_t head_dim = q.size(3);
-    
-    size_t total_q = batch * num_q_heads * seq_len * (head_dim / 2);
-    size_t total_k = batch * num_kv_heads * seq_len * (head_dim / 2);
-    size_t max_total = std::max(total_q, total_k);
-    
-    int threads = 256;
-    int blocks = CEIL_DIV(max_total, threads);
-    
-    apply_rope_kernel<<<blocks, threads, 0, stream>>>(q.data(), k.data(), cos.data(), sin.data(),
-                                           batch, num_q_heads, num_kv_heads, seq_len, head_dim);
+    size_t batch = q.size(0), num_q = q.size(1), num_kv = k.size(1), seq = q.size(2), dim = q.size(3);
+    size_t max_total = std::max(batch * num_q * seq * dim/2, batch * num_kv * seq * dim/2);
+    apply_rope_kernel<<<CEIL_DIV(max_total, 256), 256, 0, stream>>>(q.data(), k.data(), cos.data(), sin.data(),
+                                                                     batch, num_q, num_kv, seq, dim);
 }
 
 void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y, cudaStream_t stream) {
@@ -703,30 +535,15 @@ void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y, cudaStream_t stream) {
         CHECK_CUDA(cudaMemcpyAsync(y.data(), x.data(), x.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         return;
     }
-    
-    size_t batch = x.size(0);
-    size_t num_kv_heads = x.size(1);
-    size_t seq_len = x.size(2);
-    size_t head_dim = x.size(3);
-    
-    size_t total_elements = y.size();
-    int threads = 256;
-    int blocks = CEIL_DIV(total_elements, threads);
-    repeat_kv_kernel<<<blocks, threads, 0, stream>>>(x.data(), y.data(), batch, num_kv_heads, n_rep, seq_len, head_dim);
+    repeat_kv_kernel<<<CEIL_DIV(y.size(), 256), 256, 0, stream>>>(x.data(), y.data(),
+        x.size(0), x.size(1), n_rep, x.size(2), x.size(3));
 }
 
 void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias, Tensor& y, cudaStream_t stream) {
-    size_t batch = x.size(0);
-    size_t channels = x.size(1);
-    size_t seq_len = x.size(2);
-    size_t kernel_size = weight.size(2);
-    
-    dim3 threads(256);
-    dim3 grid(CEIL_DIV(seq_len, 256), channels, batch);
-    const float* bias_ptr = (bias != nullptr) ? bias->data() : nullptr;
-    
-    causal_conv1d_kernel<<<grid, threads, 0, stream>>>(x.data(), weight.data(), bias_ptr, y.data(),
-                                            batch, channels, seq_len, kernel_size);
+    size_t batch = x.size(0), ch = x.size(1), seq = x.size(2), ks = weight.size(2);
+    dim3 grid(CEIL_DIV(seq, 256), ch, batch);
+    causal_conv1d_kernel<<<grid, 256, 0, stream>>>(x.data(), weight.data(), bias ? bias->data() : nullptr,
+                                                    y.data(), batch, ch, seq, ks);
 }
 
 } // namespace tensor_ops
