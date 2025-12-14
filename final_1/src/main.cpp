@@ -15,6 +15,7 @@
 extern MPI_Comm g_tp_comm;
 
 static int num_samples = 1;
+static int micro_batch_size = 0; // 0 means auto (equal to num_samples)
 static bool run_validation = false;
 static bool run_warmup = false;
 
@@ -77,9 +78,10 @@ void print_help() {
   MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
   if (mpi_rank == 0) {
     fprintf(stdout,
-            " Usage: ./main  [-n 'num_samples'] [-v] [-w] [-h]\n");
+            " Usage: ./main  [-n 'num_samples'] [-m 'micro_batch_size'] [-v] [-w] [-h]\n");
     fprintf(stdout, " Options:\n");
     fprintf(stdout, "  -n: Number of input samples (default: 1)\n");
+    fprintf(stdout, "  -m: Micro-batch size (default: 0 [auto])\n");
     fprintf(stdout, "  -v: Enable validation (default: OFF)\n");
     fprintf(stdout, "  -w: Enable warm-up (default: OFF)\n");
     fprintf(stdout, "  -h: Print manual and options (default: OFF)\n");
@@ -88,9 +90,10 @@ void print_help() {
 
 void parse_args(int argc, char **argv) {
   int args;
-  while ((args = getopt(argc, argv, "n:vwh")) != -1) {
+  while ((args = getopt(argc, argv, "n:m:vwh")) != -1) {
     switch (args) {
       case 'n': num_samples = atoi(optarg); break;
+      case 'm': micro_batch_size = atoi(optarg); break;
       case 'v': run_validation = true; break;
       case 'w': run_warmup = true; break;
       case 'h':
@@ -189,6 +192,11 @@ int main(int argc, char* argv[]) {
     std::string model_file = "/mnt/ramdisk/model.bin";
     std::string input_file = "data/inputs.bin";
     std::string output_file = "data/outputs.bin";
+    
+    // Auto-configure micro-batch size if not set
+    if (micro_batch_size <= 0) {
+        micro_batch_size = num_samples;
+    }
     
     ////////////////////////////////////////////////////////////////////
     // INITIALIZATION                                                 //
@@ -324,25 +332,66 @@ int main(int argc, char* argv[]) {
     // All ranks on the same node cooperate (TP) on the samples assigned to that node.
     // Use a single batched forward to exploit num_samples >> 1.
     if (local_num_samples > 0) {
-        int* d_input_ids = nullptr;
-        size_t ids_count = (size_t)local_num_samples * (size_t)seq_length;
-        CHECK_CUDA(cudaMalloc(&d_input_ids, ids_count * sizeof(int)));
-        CHECK_CUDA(cudaMemcpy(d_input_ids,
-                              inputs_ptr + (size_t)sample_begin * (size_t)seq_length,
-                              ids_count * sizeof(int),
-                              cudaMemcpyHostToDevice));
-
-        Tensor logits_batch;
-        model.forward_batch(d_input_ids, (size_t)local_num_samples, (size_t)seq_length, logits_batch);
-
-        if (node_rank == 0) {
-            CHECK_CUDA(cudaMemcpy(local_outputs_host,
-                                  logits_batch.data(),
-                                  (size_t)local_num_samples * (size_t)VOCAB_SIZE * sizeof(float),
-                                  cudaMemcpyDeviceToHost));
+        // Register inputs_buffer for async copy if needed
+        if (mpi_rank != 0) {
+            cudaHostRegister(inputs_buffer.data(), inputs_buffer.size() * sizeof(int), cudaHostRegisterDefault);
         }
 
+        // Create streams
+        const int n_streams = 2;
+        cudaStream_t streams[n_streams];
+        for (int i = 0; i < n_streams; i++) CHECK_CUDA(cudaStreamCreate(&streams[i]));
+
+        // Allocate device memory for inputs
+        int* d_input_ids = nullptr;
+        size_t total_ids_count = (size_t)local_num_samples * (size_t)seq_length;
+        CHECK_CUDA(cudaMalloc(&d_input_ids, total_ids_count * sizeof(int)));
+
+        // Output tensors for each stream to allow memory reuse and safety
+        std::vector<Tensor> stream_logits(n_streams);
+
+        // Pipeline loop
+        for (int i = 0; i < local_num_samples; i += micro_batch_size) {
+            int stream_idx = (i / micro_batch_size) % n_streams;
+            int current_batch = std::min(micro_batch_size, local_num_samples - i);
+            size_t current_offset = (size_t)i * (size_t)seq_length;
+            size_t current_size = (size_t)current_batch * (size_t)seq_length;
+
+            // 1. H2D Copy (Async)
+            CHECK_CUDA(cudaMemcpyAsync(d_input_ids + current_offset,
+                                      inputs_ptr + (size_t)sample_begin * (size_t)seq_length + current_offset,
+                                      current_size * sizeof(int),
+                                      cudaMemcpyHostToDevice,
+                                      streams[stream_idx]));
+
+            // 2. Compute (Async)
+            model.forward_batch(d_input_ids + current_offset, 
+                               (size_t)current_batch, 
+                               (size_t)seq_length, 
+                               stream_logits[stream_idx], 
+                               streams[stream_idx]);
+
+            // 3. D2H Copy (Async)
+            if (node_rank == 0) {
+                CHECK_CUDA(cudaMemcpyAsync(local_outputs_host + (size_t)i * VOCAB_SIZE,
+                                          stream_logits[stream_idx].data(),
+                                          (size_t)current_batch * (size_t)VOCAB_SIZE * sizeof(float),
+                                          cudaMemcpyDeviceToHost,
+                                          streams[stream_idx]));
+            }
+        }
+
+        // Synchronize and cleanup
+        for (int i = 0; i < n_streams; i++) {
+            CHECK_CUDA(cudaStreamSynchronize(streams[i]));
+            CHECK_CUDA(cudaStreamDestroy(streams[i]));
+        }
+        
         CHECK_CUDA(cudaFree(d_input_ids));
+        
+        if (mpi_rank != 0) {
+            cudaHostUnregister(inputs_buffer.data());
+        }
     }
 
     CHECK_CUDA(cudaDeviceSynchronize());

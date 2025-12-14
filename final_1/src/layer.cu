@@ -600,20 +600,20 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t
     CHECK_CUDA(cudaGetLastError());
 }
 
-void add(const Tensor& a, const Tensor& b, Tensor& c) {
+void add(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
     size_t n = a.size();
     int threads = 256;
     int vec_n = CEIL_DIV(n, 4);
     int blocks = CEIL_DIV(vec_n, threads);
-    add_kernel_vec<<<blocks, threads>>>(a.data(), b.data(), c.data(), n);
+    add_kernel_vec<<<blocks, threads, 0, stream>>>(a.data(), b.data(), c.data(), n);
 }
 
-void add_scalar(const Tensor& a, float b, Tensor& c) {
+void add_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) {
     size_t n = a.size();
     int threads = 256;
     int vec_n = CEIL_DIV(n, 4);
     int blocks = CEIL_DIV(vec_n, threads);
-    add_scalar_kernel_vec<<<blocks, threads>>>(a.data(), b, c.data(), n);
+    add_scalar_kernel_vec<<<blocks, threads, 0, stream>>>(a.data(), b, c.data(), n);
 }
 
 void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
@@ -624,19 +624,19 @@ void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
     mul_kernel_vec<<<blocks, threads, 0, stream>>>(a.data(), b.data(), c.data(), n);
 }
 
-void mul_scalar(const Tensor& a, float b, Tensor& c) {
+void mul_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) {
     size_t n = a.size();
     int threads = 256;
     int vec_n = CEIL_DIV(n, 4);
     int blocks = CEIL_DIV(vec_n, threads);
-    mul_scalar_kernel_vec<<<blocks, threads>>>(a.data(), b, c.data(), n);
+    mul_scalar_kernel_vec<<<blocks, threads, 0, stream>>>(a.data(), b, c.data(), n);
 }
 
-void sigmoid(const Tensor& x, Tensor& y) {
+void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream) {
     size_t n = x.size();
     int threads = 256;
     int blocks = CEIL_DIV(n, threads);
-    sigmoid_kernel<<<blocks, threads>>>(x.data(), y.data(), n);
+    sigmoid_kernel<<<blocks, threads, 0, stream>>>(x.data(), y.data(), n);
 }
 
 void silu(const Tensor& x, Tensor& y, cudaStream_t stream) {
@@ -647,7 +647,7 @@ void silu(const Tensor& x, Tensor& y, cudaStream_t stream) {
     silu_kernel_vec<<<blocks, threads, 0, stream>>>(x.data(), y.data(), n);
 }
 
-void softmax(const Tensor& x, Tensor& y, int dim) {
+void softmax(const Tensor& x, Tensor& y, int dim, cudaStream_t stream) {
     size_t outer_size = 1;
     for (size_t i = 0; i < x.ndim() - 1; i++) outer_size *= x.size(i);
     size_t inner_size = x.size(-1);
@@ -657,10 +657,10 @@ void softmax(const Tensor& x, Tensor& y, int dim) {
     if (threads > 1024) threads = 1024;
     
     size_t shared_mem = threads * sizeof(float);
-    softmax_kernel<<<outer_size, threads, shared_mem>>>(x.data(), y.data(), inner_size);
+    softmax_kernel<<<outer_size, threads, shared_mem, stream>>>(x.data(), y.data(), inner_size);
 }
 
-void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y) {
+void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y, cudaStream_t stream) {
     size_t outer_size = 1;
     for (size_t i = 0; i < x.ndim() - 1; i++) outer_size *= x.size(i);
     size_t hidden_size = x.size(-1);
@@ -670,17 +670,17 @@ void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y) {
     if (threads > 1024) threads = 1024;
     
     size_t shared_mem = threads * sizeof(float);
-    rms_norm_kernel<<<outer_size, threads, shared_mem>>>(x.data(), weight.data(), eps, y.data(), hidden_size);
+    rms_norm_kernel<<<outer_size, threads, shared_mem, stream>>>(x.data(), weight.data(), eps, y.data(), hidden_size);
 }
 
 void compute_rope_embeddings(size_t head_dim, size_t max_seq_len, float theta,
-                             Tensor& cos, Tensor& sin) {
+                             Tensor& cos, Tensor& sin, cudaStream_t stream) {
     int threads = 256;
     int blocks = CEIL_DIV(max_seq_len, threads);
-    compute_rope_kernel<<<blocks, threads>>>(head_dim, max_seq_len, theta, cos.data(), sin.data());
+    compute_rope_kernel<<<blocks, threads, 0, stream>>>(head_dim, max_seq_len, theta, cos.data(), sin.data());
 }
 
-void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor& sin) {
+void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor& sin, cudaStream_t stream) {
     size_t batch = q.size(0);
     size_t num_q_heads = q.size(1);
     size_t num_kv_heads = k.size(1);
@@ -694,13 +694,13 @@ void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor&
     int threads = 256;
     int blocks = CEIL_DIV(max_total, threads);
     
-    apply_rope_kernel<<<blocks, threads>>>(q.data(), k.data(), cos.data(), sin.data(),
+    apply_rope_kernel<<<blocks, threads, 0, stream>>>(q.data(), k.data(), cos.data(), sin.data(),
                                            batch, num_q_heads, num_kv_heads, seq_len, head_dim);
 }
 
-void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y) {
+void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y, cudaStream_t stream) {
     if (n_rep == 1) {
-        CHECK_CUDA(cudaMemcpy(y.data(), x.data(), x.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+        CHECK_CUDA(cudaMemcpyAsync(y.data(), x.data(), x.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         return;
     }
     
@@ -712,10 +712,10 @@ void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y) {
     size_t total_elements = y.size();
     int threads = 256;
     int blocks = CEIL_DIV(total_elements, threads);
-    repeat_kv_kernel<<<blocks, threads>>>(x.data(), y.data(), batch, num_kv_heads, n_rep, seq_len, head_dim);
+    repeat_kv_kernel<<<blocks, threads, 0, stream>>>(x.data(), y.data(), batch, num_kv_heads, n_rep, seq_len, head_dim);
 }
 
-void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias, Tensor& y) {
+void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias, Tensor& y, cudaStream_t stream) {
     size_t batch = x.size(0);
     size_t channels = x.size(1);
     size_t seq_len = x.size(2);
@@ -725,7 +725,7 @@ void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias, Te
     dim3 grid(CEIL_DIV(seq_len, 256), channels, batch);
     const float* bias_ptr = (bias != nullptr) ? bias->data() : nullptr;
     
-    causal_conv1d_kernel<<<grid, threads>>>(x.data(), weight.data(), bias_ptr, y.data(),
+    causal_conv1d_kernel<<<grid, threads, 0, stream>>>(x.data(), weight.data(), bias_ptr, y.data(),
                                             batch, channels, seq_len, kernel_size);
 }
 
@@ -739,8 +739,8 @@ RMSNorm::RMSNorm(const std::string& weight_file) {
     weight_ = Tensor::load_from_file(weight_file);
 }
 
-void RMSNorm::forward(const Tensor& x, Tensor& y) {
-    tensor_ops::rms_norm(x, weight_, RMS_NORM_EPS, y);
+void RMSNorm::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
+    tensor_ops::rms_norm(x, weight_, RMS_NORM_EPS, y, stream);
 }
 
 RotaryEmbedding::RotaryEmbedding() : max_seq_len_(MAX_POSITION_EMBEDDINGS) {
@@ -750,8 +750,8 @@ RotaryEmbedding::RotaryEmbedding() : max_seq_len_(MAX_POSITION_EMBEDDINGS) {
     CHECK_CUDA(cudaDeviceSynchronize());
 }
 
-void RotaryEmbedding::forward(size_t seq_len, Tensor& cos, Tensor& sin) {
+void RotaryEmbedding::forward(size_t seq_len, Tensor& cos, Tensor& sin, cudaStream_t stream) {
     size_t copy_size = seq_len * HEAD_DIM * sizeof(float);
-    CHECK_CUDA(cudaMemcpy(cos.data(), cos_cached_.data(), copy_size, cudaMemcpyDeviceToDevice));
-    CHECK_CUDA(cudaMemcpy(sin.data(), sin_cached_.data(), copy_size, cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemcpyAsync(cos.data(), cos_cached_.data(), copy_size, cudaMemcpyDeviceToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(sin.data(), sin_cached_.data(), copy_size, cudaMemcpyDeviceToDevice, stream));
 }

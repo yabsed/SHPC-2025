@@ -9,7 +9,7 @@
 class RMSNorm {
 public:
     RMSNorm(const std::string& weight_file);
-    void forward(const Tensor& x, Tensor& y);
+    void forward(const Tensor& x, Tensor& y, cudaStream_t stream = 0);
     
 private:
     Tensor weight_;
@@ -19,7 +19,7 @@ private:
 class RotaryEmbedding {
 public:
     RotaryEmbedding();
-    void forward(size_t seq_len, Tensor& cos, Tensor& sin);
+    void forward(size_t seq_len, Tensor& cos, Tensor& sin, cudaStream_t stream = 0);
     
 private:
     Tensor cos_cached_;
@@ -56,7 +56,7 @@ class SparseMoeBlock {
 public:
     SparseMoeBlock(int layer_idx);
     ~SparseMoeBlock();
-    void forward(const Tensor& x, Tensor& y, Tensor& router_logits);
+    void forward(const Tensor& x, Tensor& y, Tensor& router_logits, cudaStream_t stream = 0);
     
 private:
     Tensor gate_;  // router
@@ -98,7 +98,7 @@ private:
     int num_expert_streams_ = 0;
     bool expert_parallel_initialized_ = false;
     
-    void route_tokens(const Tensor& router_logits);
+    void route_tokens(const Tensor& router_logits, cudaStream_t stream = 0);
 };
 
 // Multi-Head Attention
@@ -106,7 +106,7 @@ class Attention {
 public:
     Attention(int layer_idx);
     void forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
-                 const Tensor* attention_mask, Tensor& output);
+                 const Tensor* attention_mask, Tensor& output, cudaStream_t stream = 0);
     
 private:
     Tensor q_proj_;
@@ -126,7 +126,7 @@ private:
 class ShortConv {
 public:
     ShortConv(int layer_idx);
-    void forward(const Tensor& x, Tensor& y);
+    void forward(const Tensor& x, Tensor& y, cudaStream_t stream = 0);
     
 private:
     Tensor conv_weight_;
@@ -147,7 +147,7 @@ class DecoderLayer {
 public:
     DecoderLayer(int layer_idx, bool is_attention_layer);
     void forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
-                 const Tensor* attention_mask, Tensor& output);
+                 const Tensor* attention_mask, Tensor& output, cudaStream_t stream = 0);
     
     bool is_attention_layer() const { return is_attention_layer_; }
     
