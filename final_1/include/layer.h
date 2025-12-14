@@ -47,12 +47,22 @@ private:
 class SparseMoeBlock {
 public:
     SparseMoeBlock(int layer_idx);
+    ~SparseMoeBlock();
     void forward(const Tensor& x, Tensor& y, Tensor& router_logits);
     
 private:
     Tensor gate_;  // router
     std::vector<MLP> experts_;
     Tensor expert_bias_;  // optional
+
+    // GPU routing buffers (to avoid D2H logits + per-step cudaMalloc)
+    int* d_topk_indices_ = nullptr;
+    float* d_topk_weights_ = nullptr;
+    size_t topk_capacity_tokens_ = 0;
+
+    int* d_map_indices_ = nullptr;
+    float* d_weights_ = nullptr;
+    size_t map_capacity_ = 0;
     
     // [TP 추가]
     int mpi_rank_;

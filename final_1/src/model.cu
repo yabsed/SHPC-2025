@@ -9,12 +9,79 @@
 #include <mpi.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
+
 // Global model loader (definition)
 std::unique_ptr<ModelLoader> g_model_loader;
 
 // ============================================================================
 // CUDA Kernels
 // ============================================================================
+
+// [MoE Routing]: compute top-k expert indices/weights per token on GPU.
+// This removes the major bottleneck of D2H router logits + CPU partial_sort.
+__global__ void moe_topk_route_kernel(const float* __restrict__ router_logits,
+                                      const float* __restrict__ expert_bias,
+                                      int num_tokens,
+                                      int* __restrict__ topk_indices,
+                                      float* __restrict__ topk_weights) {
+    int token = blockIdx.x;
+    if (token >= num_tokens) return;
+
+    int e = threadIdx.x;
+    __shared__ float sh_score[NUM_EXPERTS];
+    __shared__ float sh_weight[NUM_EXPERTS];
+
+    if (e < (int)NUM_EXPERTS) {
+        float logit = router_logits[token * (int)NUM_EXPERTS + e];
+        // sigmoid(logit)
+        float w = 1.0f / (1.0f + __expf(-logit));
+        float score = w;
+        if (expert_bias != nullptr && USE_EXPERT_BIAS) {
+            score += expert_bias[e];
+        }
+        sh_score[e] = score;
+        sh_weight[e] = w;
+    }
+    __syncthreads();
+
+    if (e == 0) {
+        int out_base = token * (int)NUM_EXPERTS_PER_TOK;
+        float selected_w[NUM_EXPERTS_PER_TOK];
+
+        // Select top-k by score (k is small, NUM_EXPERTS is small).
+        #pragma unroll
+        for (int k = 0; k < (int)NUM_EXPERTS_PER_TOK; k++) {
+            float best = -1e20f;
+            int best_i = 0;
+            for (int i = 0; i < (int)NUM_EXPERTS; i++) {
+                float s = sh_score[i];
+                if (s > best) {
+                    best = s;
+                    best_i = i;
+                }
+            }
+            topk_indices[out_base + k] = best_i;
+            selected_w[k] = sh_weight[best_i];
+            sh_score[best_i] = -1e20f; // remove
+        }
+
+        if (NORM_TOPK_PROB) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < (int)NUM_EXPERTS_PER_TOK; k++) sum += selected_w[k];
+            if (sum > 1e-6f) {
+                #pragma unroll
+                for (int k = 0; k < (int)NUM_EXPERTS_PER_TOK; k++) selected_w[k] /= sum;
+            }
+        }
+
+        #pragma unroll
+        for (int k = 0; k < (int)NUM_EXPERTS_PER_TOK; k++) {
+            topk_weights[out_base + k] = selected_w[k] * ROUTED_SCALING_FACTOR;
+        }
+    }
+}
 
 // [MoE Gather]: Collect tokens assigned to specific experts
 __global__ void gather_moe_input_kernel(const float* x, float* sorted_x, const int* map_indices, 
@@ -317,63 +384,38 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
     }
 }
 
+SparseMoeBlock::~SparseMoeBlock() {
+    if (d_topk_indices_ != nullptr) CHECK_CUDA(cudaFree(d_topk_indices_));
+    if (d_topk_weights_ != nullptr) CHECK_CUDA(cudaFree(d_topk_weights_));
+    if (d_map_indices_ != nullptr) CHECK_CUDA(cudaFree(d_map_indices_));
+    if (d_weights_ != nullptr) CHECK_CUDA(cudaFree(d_weights_));
+}
+
 void SparseMoeBlock::route_tokens(const Tensor& router_logits, 
                                    std::vector<int>& top_k_indices,
                                    std::vector<float>& top_k_weights) {
-    size_t num_logits = router_logits.size();
-    std::vector<float> logits_host(num_logits);
-    CHECK_CUDA(cudaMemcpy(logits_host.data(), router_logits.data(), num_logits * sizeof(float), cudaMemcpyDeviceToHost));
-
-    // Load expert bias to host for calculation
-    std::vector<float> expert_bias_host;
-    if (USE_EXPERT_BIAS && expert_bias_.size() > 0) {
-        expert_bias_host.resize(NUM_EXPERTS);
-        CHECK_CUDA(cudaMemcpy(expert_bias_host.data(), expert_bias_.data(), NUM_EXPERTS * sizeof(float), cudaMemcpyDeviceToHost));
-    }
-
     size_t num_tokens = router_logits.size(0);
-    top_k_indices.resize(num_tokens * NUM_EXPERTS_PER_TOK);
-    top_k_weights.resize(num_tokens * NUM_EXPERTS_PER_TOK);
-    
-    for (size_t t = 0; t < num_tokens; t++) {
-        std::vector<float> routing_weights(NUM_EXPERTS);
-        for (size_t e = 0; e < NUM_EXPERTS; e++) {
-            float logit = logits_host[t * NUM_EXPERTS + e]; 
-            routing_weights[e] = 1.0f / (1.0f + std::exp(-logit));
-        }
-        
-        std::vector<std::pair<float, int>> scores(NUM_EXPERTS);
-        for (size_t e = 0; e < NUM_EXPERTS; e++) {
-             float score = routing_weights[e];
-             // [Accuracy Fix] Add bias to routing score
-             if (USE_EXPERT_BIAS && !expert_bias_host.empty()) {
-                 score += expert_bias_host[e];
-             }
-             scores[e] = {score, (int)e};
-        }
-        
-        std::partial_sort(scores.begin(), scores.begin() + NUM_EXPERTS_PER_TOK, scores.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        
-        std::vector<float> selected_weights(NUM_EXPERTS_PER_TOK);
-        for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            int expert_idx = scores[k].second;
-            top_k_indices[t * NUM_EXPERTS_PER_TOK + k] = expert_idx;
-            selected_weights[k] = routing_weights[expert_idx];
-        }
-        
-        if (NORM_TOPK_PROB) {
-            float sum = 0.0f;
-            for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) sum += selected_weights[k];
-            if (sum > 1e-6f) {
-                for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) selected_weights[k] /= sum;
-            }
-        }
-        
-        for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            top_k_weights[t * NUM_EXPERTS_PER_TOK + k] = selected_weights[k] * ROUTED_SCALING_FACTOR;
-        }
+    size_t out_elems = num_tokens * NUM_EXPERTS_PER_TOK;
+
+    // Ensure device buffers
+    if (topk_capacity_tokens_ < num_tokens) {
+        if (d_topk_indices_ != nullptr) CHECK_CUDA(cudaFree(d_topk_indices_));
+        if (d_topk_weights_ != nullptr) CHECK_CUDA(cudaFree(d_topk_weights_));
+        CHECK_CUDA(cudaMalloc(&d_topk_indices_, out_elems * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&d_topk_weights_, out_elems * sizeof(float)));
+        topk_capacity_tokens_ = num_tokens;
     }
+
+    // Run GPU routing
+    const float* bias_ptr = (USE_EXPERT_BIAS && expert_bias_.size() > 0) ? expert_bias_.data() : nullptr;
+    moe_topk_route_kernel<<<(int)num_tokens, 32>>>(router_logits.data(), bias_ptr, (int)num_tokens,
+                                                   d_topk_indices_, d_topk_weights_);
+
+    // Copy only top-k outputs to host (small)
+    top_k_indices.resize(out_elems);
+    top_k_weights.resize(out_elems);
+    CHECK_CUDA(cudaMemcpy(top_k_indices.data(), d_topk_indices_, out_elems * sizeof(int), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(top_k_weights.data(), d_topk_weights_, out_elems * sizeof(float), cudaMemcpyDeviceToHost));
 }
 
 void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) {
@@ -428,18 +470,21 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
     // 2. Prepare GPU Buffers for Gather
     Tensor sorted_input({(size_t)total_assignments, hidden_size});
     
-    int* d_map_indices;
-    float* d_weights;
-    CHECK_CUDA(cudaMalloc(&d_map_indices, total_assignments * sizeof(int)));
-    CHECK_CUDA(cudaMalloc(&d_weights, total_assignments * sizeof(float)));
-    
-    CHECK_CUDA(cudaMemcpy(d_map_indices, h_map_indices.data(), total_assignments * sizeof(int), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(d_weights, h_weights.data(), total_assignments * sizeof(float), cudaMemcpyHostToDevice));
+    // Reuse device buffers to avoid per-step cudaMalloc/cudaFree
+    if (map_capacity_ < (size_t)total_assignments) {
+        if (d_map_indices_ != nullptr) CHECK_CUDA(cudaFree(d_map_indices_));
+        if (d_weights_ != nullptr) CHECK_CUDA(cudaFree(d_weights_));
+        CHECK_CUDA(cudaMalloc(&d_map_indices_, total_assignments * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&d_weights_, total_assignments * sizeof(float)));
+        map_capacity_ = (size_t)total_assignments;
+    }
+    CHECK_CUDA(cudaMemcpy(d_map_indices_, h_map_indices.data(), total_assignments * sizeof(int), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_weights_, h_weights.data(), total_assignments * sizeof(float), cudaMemcpyHostToDevice));
     
     // 3. Gather
     int threads = 256;
     int blocks = (total_assignments * hidden_size + threads - 1) / threads;
-    gather_moe_input_kernel<<<blocks, threads>>>(x_flat.data(), sorted_input.data(), d_map_indices, 
+    gather_moe_input_kernel<<<blocks, threads>>>(x_flat.data(), sorted_input.data(), d_map_indices_, 
                                                  total_assignments, hidden_size);
     
     // 4. Batch Execution
@@ -468,11 +513,8 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
     y.zero(); 
     
     scatter_moe_output_kernel<<<blocks, threads>>>(sorted_output.data(), y.data(), 
-                                                   d_map_indices, d_weights,
+                                                   d_map_indices_, d_weights_,
                                                    total_assignments, hidden_size);
-    
-    CHECK_CUDA(cudaFree(d_map_indices));
-    CHECK_CUDA(cudaFree(d_weights));
 }
 
 // Attention Implementation
