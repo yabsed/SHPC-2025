@@ -17,6 +17,9 @@ public:
     
     // Forward pass
     void forward(const std::vector<int>& input_ids, Tensor& logits);
+
+    // Batched forward pass: input_ids is a device pointer to (batch * seq_len) int32 token ids.
+    void forward_batch(const int* input_ids_device, size_t batch, size_t seq_len, Tensor& logits);
     
 private:
     std::unique_ptr<ModelLoader> loader_;

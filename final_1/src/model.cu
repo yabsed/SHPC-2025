@@ -22,6 +22,54 @@ std::unique_ptr<ModelLoader> g_model_loader;
 // CUDA Kernels
 // ============================================================================
 
+// [Embedding] Gather token embeddings: out is (total_tokens, hidden)
+__global__ void embedding_lookup_kernel(const float* __restrict__ embed,
+                                       const int* __restrict__ ids,
+                                       float* __restrict__ out,
+                                       int total_tokens,
+                                       int hidden) {
+    int token = (int)blockIdx.x;
+    if (token >= total_tokens) return;
+
+    int tid = (int)threadIdx.x;
+    int token_id = ids[token];
+
+    const float* src = embed + (size_t)token_id * (size_t)hidden;
+    float* dst = out + (size_t)token * (size_t)hidden;
+
+    int h4 = (hidden / 4) * 4;
+    for (int i = tid * 4; i < h4; i += (int)blockDim.x * 4) {
+        float4 v = *reinterpret_cast<const float4*>(src + i);
+        *reinterpret_cast<float4*>(dst + i) = v;
+    }
+    for (int i = h4 + tid; i < hidden; i += (int)blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+// [Last Token] Gather last hidden state for each batch element: last is (batch, hidden)
+__global__ void gather_last_token_kernel(const float* __restrict__ normed,
+                                        float* __restrict__ last,
+                                        int batch,
+                                        int seq_len,
+                                        int hidden) {
+    int b = (int)blockIdx.x;
+    if (b >= batch) return;
+
+    int tid = (int)threadIdx.x;
+    const float* src = normed + ((size_t)b * (size_t)seq_len + (size_t)(seq_len - 1)) * (size_t)hidden;
+    float* dst = last + (size_t)b * (size_t)hidden;
+
+    int h4 = (hidden / 4) * 4;
+    for (int i = tid * 4; i < h4; i += (int)blockDim.x * 4) {
+        float4 v = *reinterpret_cast<const float4*>(src + i);
+        *reinterpret_cast<float4*>(dst + i) = v;
+    }
+    for (int i = h4 + tid; i < hidden; i += (int)blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
 // [MoE Routing]: compute top-k expert indices/weights per token on GPU.
 // This removes the major bottleneck of D2H router logits + CPU partial_sort.
 __global__ void moe_topk_route_kernel(const float* __restrict__ router_logits,
@@ -324,7 +372,21 @@ void tensor_allreduce_sum(Tensor& t, int rank, int world_size) {
     bool use_cuda_aware = (enable_cuda_aware && std::strcmp(enable_cuda_aware, "0") != 0) &&
                           !(disable_cuda_aware && std::strcmp(disable_cuda_aware, "0") != 0);
 
-    if (use_cuda_aware && count <= (size_t)INT_MAX) {
+    // NOTE: Some MPI+UCX builds are CUDA-aware only for smaller payloads; large device-buffer
+    // collectives can fail with MPI_ERR_TRUNCATE. Make the choice purely from message size so
+    // every rank follows the same path.
+    // Default: disable CUDA-aware collectives (device pointer) because some UCX/OpenMPI
+    // configurations intermittently fail with MPI_ERR_TRUNCATE at moderate message sizes.
+    // Opt-in by setting SHPC_CUDA_AWARE_MAX_BYTES (>0).
+    constexpr size_t kCudaAwareMaxBytesDefault = 0;
+    size_t cuda_aware_max_bytes = kCudaAwareMaxBytesDefault;
+    if (const char* env_max = std::getenv("SHPC_CUDA_AWARE_MAX_BYTES")) {
+        long long v = std::atoll(env_max);
+        if (v > 0) cuda_aware_max_bytes = (size_t)v;
+    }
+    const size_t bytes = count * sizeof(float);
+
+    if (use_cuda_aware && cuda_aware_max_bytes > 0 && count <= (size_t)INT_MAX && bytes <= cuda_aware_max_bytes) {
         int rc = MPI_Allreduce(MPI_IN_PLACE, t.data(), (int)count, MPI_FLOAT, MPI_SUM, g_tp_comm);
         if (rc == MPI_SUCCESS) return;
     }
@@ -350,10 +412,10 @@ MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::stri
 }
 
 void MLP::forward(const Tensor& x, Tensor& y) {
-    forward(x, y, 0);
+    forward(x, y, 0, true);
 }
 
-void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
+void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce) {
     size_t num_tokens;
     size_t hidden_size;
     
@@ -404,8 +466,12 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     Tensor y_flat({num_tokens, hidden_size}, y_storage_.data(), false);
     tensor_ops::matmul_transposed(hidden, w2_, y_flat, stream);
     
-    // 3. All Reduce
-    tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_);
+    // 3. All Reduce (optional)
+    // For MoE experts, num_tokens can vary per expert; reducing per-expert can trigger
+    // MPI_ERR_TRUNCATE if ranks diverge. In that case we reduce once at the MoE block output.
+    if (do_allreduce) {
+        tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_);
+    }
     
     // Reshape output to match input shape
     // But y might be provided with specific shape or empty.
@@ -589,7 +655,7 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
                                    sorted_output.data() + offset * hidden_size,
                                    false);
 
-            experts_[e].forward(expert_in_view, expert_out_view, stream);
+            experts_[e].forward(expert_in_view, expert_out_view, stream, true);
         }
 
         // Synchronize default stream before scatter
@@ -613,7 +679,8 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
                                    sorted_output.data() + offset * hidden_size,
                                    false);
 
-            experts_[e].forward(expert_in_view, expert_out_view);
+            // IMPORTANT: skip per-expert Allreduce in TP mode; we'll reduce once after scatter.
+            experts_[e].forward(expert_in_view, expert_out_view, 0, false);
         }
     }
     
@@ -624,6 +691,11 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
     scatter_moe_output_kernel<<<blocks, threads>>>(sorted_output.data(), y.data(), 
                                                    d_map_indices_, d_weights_,
                                                    total_assignments, hidden_size);
+
+    // Tensor-parallel reduction: do it once on the fixed-size output (batch*seq_len*hidden)
+    // so all ranks call Allreduce with identical counts.
+    Tensor y_flat = y.view({num_tokens, hidden_size});
+    tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_);
 }
 
 // Attention Implementation
@@ -936,42 +1008,48 @@ void LFM2Model::load_output_layers() {
 }
 
 void LFM2Model::forward(const std::vector<int>& input_ids, Tensor& logits) {
-    size_t batch = 1;
-    size_t seq_len = input_ids.size();
-    
-    Tensor hidden_states({batch, seq_len, HIDDEN_SIZE});
-    
-    for (size_t i = 0; i < seq_len; i++) {
-        int token_id = input_ids[i];
-        CHECK_CUDA(cudaMemcpy(hidden_states.data() + i * HIDDEN_SIZE, 
-                              embed_tokens_.data() + token_id * HIDDEN_SIZE, 
-                              HIDDEN_SIZE * sizeof(float), 
-                              cudaMemcpyDeviceToDevice));
+    const size_t batch = 1;
+    const size_t seq_len = input_ids.size();
+
+    int* d_ids = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_ids, seq_len * sizeof(int)));
+    CHECK_CUDA(cudaMemcpy(d_ids, input_ids.data(), seq_len * sizeof(int), cudaMemcpyHostToDevice));
+    forward_batch(d_ids, batch, seq_len, logits);
+    CHECK_CUDA(cudaFree(d_ids));
+}
+
+void LFM2Model::forward_batch(const int* input_ids_device, size_t batch, size_t seq_len, Tensor& logits) {
+    if (batch == 0 || seq_len == 0) {
+        logits = Tensor();
+        return;
     }
-    
+
+    Tensor hidden_states({batch, seq_len, HIDDEN_SIZE});
+
+    const int total_tokens = (int)(batch * seq_len);
+    const int hidden = (int)HIDDEN_SIZE;
+    embedding_lookup_kernel<<<total_tokens, 256>>>(embed_tokens_.data(), input_ids_device, hidden_states.data(), total_tokens, hidden);
+    CHECK_CUDA(cudaGetLastError());
+
     Tensor cos({seq_len, HEAD_DIM});
     Tensor sin({seq_len, HEAD_DIM});
     rotary_emb_->forward(seq_len, cos, sin);
-    
+
     Tensor* attention_mask = nullptr;
-    
+
     for (size_t i = 0; i < NUM_HIDDEN_LAYERS; i++) {
         Tensor output({batch, seq_len, HIDDEN_SIZE});
         layers_[i]->forward(hidden_states, cos, sin, attention_mask, output);
-        hidden_states = std::move(output); 
+        hidden_states = std::move(output);
     }
-    
+
     Tensor normed_output({batch, seq_len, HIDDEN_SIZE});
     norm_->forward(hidden_states, normed_output);
-    
-    Tensor last_hidden({batch, 1, HIDDEN_SIZE});
-    CHECK_CUDA(cudaMemcpy(last_hidden.data(), 
-                          normed_output.data() + (seq_len - 1) * HIDDEN_SIZE, 
-                          HIDDEN_SIZE * sizeof(float), 
-                          cudaMemcpyDeviceToDevice));
-    
-    Tensor last_hidden_flat = last_hidden.view({batch, HIDDEN_SIZE});
-    
+
+    Tensor last_hidden_flat({batch, HIDDEN_SIZE});
+    gather_last_token_kernel<<<(int)batch, 256>>>(normed_output.data(), last_hidden_flat.data(), (int)batch, (int)seq_len, (int)HIDDEN_SIZE);
+    CHECK_CUDA(cudaGetLastError());
+
     logits = Tensor({batch, VOCAB_SIZE});
     tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, logits);
 }

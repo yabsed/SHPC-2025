@@ -32,7 +32,7 @@ class MLP {
 public:
     MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file);
     void forward(const Tensor& x, Tensor& y);
-    void forward(const Tensor& x, Tensor& y, cudaStream_t stream);
+    void forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce = true);
     
 private:
     Tensor w1_;  // up projection

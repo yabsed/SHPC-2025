@@ -322,24 +322,27 @@ int main(int argc, char* argv[]) {
 
     /* Call the main computation */
     // All ranks on the same node cooperate (TP) on the samples assigned to that node.
-    for (int sample_idx = sample_begin; sample_idx < sample_end; sample_idx++) {
-        // Get input for this sample
-        std::vector<int> input_ids_vec(inputs_ptr + sample_idx * seq_length, 
-                                      inputs_ptr + (sample_idx + 1) * seq_length);
-        
-        // Run forward pass (Cooperative TP)
-        Tensor logits;
-        model.forward(input_ids_vec, logits);
-        
-        // Copy results (node leader only)
+    // Use a single batched forward to exploit num_samples >> 1.
+    if (local_num_samples > 0) {
+        int* d_input_ids = nullptr;
+        size_t ids_count = (size_t)local_num_samples * (size_t)seq_length;
+        CHECK_CUDA(cudaMalloc(&d_input_ids, ids_count * sizeof(int)));
+        CHECK_CUDA(cudaMemcpy(d_input_ids,
+                              inputs_ptr + (size_t)sample_begin * (size_t)seq_length,
+                              ids_count * sizeof(int),
+                              cudaMemcpyHostToDevice));
+
+        Tensor logits_batch;
+        model.forward_batch(d_input_ids, (size_t)local_num_samples, (size_t)seq_length, logits_batch);
+
         if (node_rank == 0) {
-            // logits is on GPU. Copy to Host pinned memory.
-            // logits shape: (1, VOCAB_SIZE)
-            CHECK_CUDA(cudaMemcpy(local_outputs_host + (size_t)(sample_idx - sample_begin) * VOCAB_SIZE, 
-                                  logits.data(), 
-                                  VOCAB_SIZE * sizeof(float), 
+            CHECK_CUDA(cudaMemcpy(local_outputs_host,
+                                  logits_batch.data(),
+                                  (size_t)local_num_samples * (size_t)VOCAB_SIZE * sizeof(float),
                                   cudaMemcpyDeviceToHost));
         }
+
+        CHECK_CUDA(cudaFree(d_input_ids));
     }
 
     CHECK_CUDA(cudaDeviceSynchronize());
