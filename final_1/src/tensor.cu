@@ -7,6 +7,8 @@
 #include <numeric>
 #include <vector>
 #include <cuda_runtime.h> // CUDA Runtime Header 추가
+#include <unordered_map>
+#include <mutex>
 #include "model_loader.h"
 
 // Global model loader is declared in model.h
@@ -15,17 +17,82 @@ extern std::unique_ptr<ModelLoader> g_model_loader;
 // Tensor class implementation - structure and data management only
 // All tensor operations are implemented in layer.cu
 
+namespace {
+
+// Very small, simple caching allocator to eliminate cudaMalloc/cudaFree overhead
+// during iterative inference. Blocks are cached per CUDA device and size bucket.
+// Opt-out by setting SHPC_TENSOR_POOL=0.
+class TensorMemoryPool {
+public:
+    static TensorMemoryPool& instance() {
+        static TensorMemoryPool pool;
+        return pool;
+    }
+
+    void* acquire(int device, size_t bytes) {
+        if (!enabled_) return nullptr;
+        bytes = bucket_bytes(bytes);
+
+        std::lock_guard<std::mutex> lock(mu_);
+        auto& vec = free_[key(device, bytes)];
+        if (!vec.empty()) {
+            void* ptr = vec.back();
+            vec.pop_back();
+            return ptr;
+        }
+        return nullptr;
+    }
+
+    void release(int device, size_t bytes, void* ptr) {
+        if (!enabled_ || ptr == nullptr) return;
+        bytes = bucket_bytes(bytes);
+        std::lock_guard<std::mutex> lock(mu_);
+        free_[key(device, bytes)].push_back(ptr);
+    }
+
+    bool enabled() const { return enabled_; }
+
+private:
+    TensorMemoryPool() {
+        const char* env = std::getenv("SHPC_TENSOR_POOL");
+        enabled_ = !(env && std::strcmp(env, "0") == 0);
+    }
+
+    static size_t bucket_bytes(size_t bytes) {
+        // 256-byte alignment buckets (enough to collapse tiny variations)
+        constexpr size_t kAlign = 256;
+        return ((bytes + kAlign - 1) / kAlign) * kAlign;
+    }
+
+    static uint64_t key(int device, size_t bytes) {
+        // pack device (upper 16 bits) + size bucket (lower 48 bits)
+        return (uint64_t)((uint64_t)(device & 0xFFFF) << 48) | (uint64_t)(bytes & 0xFFFFFFFFFFFFULL);
+    }
+
+    bool enabled_ = true;
+    std::mutex mu_;
+    std::unordered_map<uint64_t, std::vector<void*>> free_;
+};
+
+static void ensure_device(int device) {
+    int cur = -1;
+    CHECK_CUDA(cudaGetDevice(&cur));
+    if (cur != device) CHECK_CUDA(cudaSetDevice(device));
+}
+
+} // namespace
+
 // Tensor constructors and destructors
-Tensor::Tensor() : size_(0), data_(nullptr), owns_data_(false) {}
+Tensor::Tensor() : size_(0), data_(nullptr), owns_data_(false), device_(-1) {}
 
 Tensor::Tensor(const std::vector<size_t>& shape) 
-    : shape_(shape), owns_data_(true) {
+    : shape_(shape), owns_data_(true), device_(-1) {
     size_ = compute_size();
     allocate();
 }
 
 Tensor::Tensor(const std::vector<size_t>& shape, float* data, bool copy)
-    : shape_(shape), owns_data_(copy) {
+    : shape_(shape), owns_data_(copy), device_(-1) {
     size_ = compute_size();
     if (copy) {
         allocate();
@@ -34,6 +101,8 @@ Tensor::Tensor(const std::vector<size_t>& shape, float* data, bool copy)
     } else {
         // copy가 false인 경우, 외부에서 주입된 포인터가 이미 GPU 포인터라고 가정합니다.
         data_ = data;
+        // Device id is only required for owned allocations.
+        device_ = -1;
     }
 }
 
@@ -43,7 +112,7 @@ Tensor::~Tensor() {
 
 // Copy constructor
 Tensor::Tensor(const Tensor& other)
-    : shape_(other.shape_), size_(other.size_), owns_data_(true) {
+    : shape_(other.shape_), size_(other.size_), owns_data_(true), device_(-1) {
     if (other.size_ > 0) {
         allocate();
         // [GPU 수정] Device to Device 복사
@@ -58,6 +127,7 @@ Tensor& Tensor::operator=(const Tensor& other) {
         shape_ = other.shape_;
         size_ = other.size_;
         owns_data_ = true;
+        device_ = -1;
         if (other.size_ > 0) {
             allocate();
             // [GPU 수정] Device to Device 복사
@@ -70,10 +140,11 @@ Tensor& Tensor::operator=(const Tensor& other) {
 // Move constructor
 Tensor::Tensor(Tensor&& other) noexcept
     : shape_(std::move(other.shape_)), size_(other.size_),
-      data_(other.data_), owns_data_(other.owns_data_) {
+            data_(other.data_), owns_data_(other.owns_data_), device_(other.device_) {
     other.data_ = nullptr;
     other.size_ = 0;
     other.owns_data_ = false;
+        other.device_ = -1;
 }
 
 // Move assignment
@@ -84,26 +155,46 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
         size_ = other.size_;
         data_ = other.data_;
         owns_data_ = other.owns_data_;
+        device_ = other.device_;
         
         other.data_ = nullptr;
         other.size_ = 0;
         other.owns_data_ = false;
+        other.device_ = -1;
     }
     return *this;
 }
 
 void Tensor::allocate() {
     if (size_ > 0) {
+        CHECK_CUDA(cudaGetDevice(&device_));
+
+        size_t bytes = size_ * sizeof(float);
+        void* pooled = TensorMemoryPool::instance().acquire(device_, bytes);
+        if (pooled != nullptr) {
+            data_ = static_cast<float*>(pooled);
+            return;
+        }
+
         // [GPU 수정] cudaMalloc 사용
-        CHECK_CUDA(cudaMalloc(&data_, size_ * sizeof(float)));
+        ensure_device(device_);
+        CHECK_CUDA(cudaMalloc(&data_, bytes));
     }
 }
 
 void Tensor::deallocate() {
     if (owns_data_ && data_ != nullptr) {
-        // [GPU 수정] cudaFree 사용
-        CHECK_CUDA(cudaFree(data_));
+        size_t bytes = size_ * sizeof(float);
+
+        if (TensorMemoryPool::instance().enabled() && device_ >= 0) {
+            // Return to pool (do not cudaFree).
+            TensorMemoryPool::instance().release(device_, bytes, data_);
+        } else {
+            // [GPU 수정] cudaFree 사용
+            CHECK_CUDA(cudaFree(data_));
+        }
         data_ = nullptr;
+        device_ = -1;
     }
 }
 

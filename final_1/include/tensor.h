@@ -93,6 +93,7 @@ private:
     size_t size_;
     float* data_;     // Points to Device Memory (GPU)
     bool owns_data_;
+  int device_;      // CUDA device id associated with data_ (valid when data_ != nullptr)
     
     void allocate();   // Uses cudaMalloc
     void deallocate(); // Uses cudaFree
