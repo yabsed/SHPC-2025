@@ -104,16 +104,16 @@ private:
 namespace tensor_ops {
     // Matrix operations
     void matmul(const Tensor& a, const Tensor& b, Tensor& c);
-    void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c); // c = a @ b^T
+  void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0); // c = a @ b^T
     
     // Element-wise operations
     void add(const Tensor& a, const Tensor& b, Tensor& c);
     void add_scalar(const Tensor& a, float b, Tensor& c);
-    void mul(const Tensor& a, const Tensor& b, Tensor& c);
+    void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0);
     void mul_scalar(const Tensor& a, float b, Tensor& c);
     
     // Activation functions
-    void silu(const Tensor& x, Tensor& y); // SiLU(x) = x * sigmoid(x)
+    void silu(const Tensor& x, Tensor& y, cudaStream_t stream = 0); // SiLU(x) = x * sigmoid(x)
     void sigmoid(const Tensor& x, Tensor& y);
     void softmax(const Tensor& x, Tensor& y, int dim);
     

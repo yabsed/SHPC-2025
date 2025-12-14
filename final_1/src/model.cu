@@ -326,6 +326,10 @@ MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::stri
 }
 
 void MLP::forward(const Tensor& x, Tensor& y) {
+    forward(x, y, 0);
+}
+
+void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     size_t num_tokens;
     size_t hidden_size;
     
@@ -344,21 +348,37 @@ void MLP::forward(const Tensor& x, Tensor& y) {
     Tensor x_flat = (x.ndim() == 3) ? x.view({num_tokens, hidden_size}) : x;
     
     // 1. Column Parallel Part (W1, W3)
-    Tensor gate({num_tokens, intermediate_size_local});
-    tensor_ops::matmul_transposed(x_flat, w1_, gate);
+    if (gate_storage_.size() == 0 || gate_storage_.ndim() != 2 || gate_storage_.size(1) != intermediate_size_local || gate_storage_.size(0) < num_tokens) {
+        gate_storage_ = Tensor({num_tokens, intermediate_size_local});
+    }
+    if (gate_silu_storage_.size() == 0 || gate_silu_storage_.ndim() != 2 || gate_silu_storage_.size(1) != intermediate_size_local || gate_silu_storage_.size(0) < num_tokens) {
+        gate_silu_storage_ = Tensor({num_tokens, intermediate_size_local});
+    }
+    if (up_storage_.size() == 0 || up_storage_.ndim() != 2 || up_storage_.size(1) != intermediate_size_local || up_storage_.size(0) < num_tokens) {
+        up_storage_ = Tensor({num_tokens, intermediate_size_local});
+    }
+    if (hidden_storage_.size() == 0 || hidden_storage_.ndim() != 2 || hidden_storage_.size(1) != intermediate_size_local || hidden_storage_.size(0) < num_tokens) {
+        hidden_storage_ = Tensor({num_tokens, intermediate_size_local});
+    }
+    if (y_storage_.size() == 0 || y_storage_.ndim() != 2 || y_storage_.size(1) != hidden_size || y_storage_.size(0) < num_tokens) {
+        y_storage_ = Tensor({num_tokens, hidden_size});
+    }
+
+    Tensor gate({num_tokens, intermediate_size_local}, gate_storage_.data(), false);
+    tensor_ops::matmul_transposed(x_flat, w1_, gate, stream);
     
-    Tensor gate_silu({num_tokens, intermediate_size_local});
-    tensor_ops::silu(gate, gate_silu);
+    Tensor gate_silu({num_tokens, intermediate_size_local}, gate_silu_storage_.data(), false);
+    tensor_ops::silu(gate, gate_silu, stream);
     
-    Tensor up({num_tokens, intermediate_size_local});
-    tensor_ops::matmul_transposed(x_flat, w3_, up);
+    Tensor up({num_tokens, intermediate_size_local}, up_storage_.data(), false);
+    tensor_ops::matmul_transposed(x_flat, w3_, up, stream);
     
-    Tensor hidden({num_tokens, intermediate_size_local});
-    tensor_ops::mul(gate_silu, up, hidden);
+    Tensor hidden({num_tokens, intermediate_size_local}, hidden_storage_.data(), false);
+    tensor_ops::mul(gate_silu, up, hidden, stream);
     
     // 2. Row Parallel Part (W2)
-    Tensor y_flat({num_tokens, hidden_size});
-    tensor_ops::matmul_transposed(hidden, w2_, y_flat);
+    Tensor y_flat({num_tokens, hidden_size}, y_storage_.data(), false);
+    tensor_ops::matmul_transposed(hidden, w2_, y_flat, stream);
     
     // 3. All Reduce
     tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_);
@@ -370,8 +390,8 @@ void MLP::forward(const Tensor& x, Tensor& y) {
     if (y.size() == 0) {
         y = Tensor(x.shape()); // Allocate same shape as x
     }
-    
-    CHECK_CUDA(cudaMemcpy(y.data(), y_flat.data(), y.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+
+    CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(), y.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 }
 
 // SparseMoeBlock Implementation
@@ -397,6 +417,18 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
         ss_bias << "layers." << layer_idx << ".feed_forward.expert_bias";
         expert_bias_ = Tensor::load_from_file(ss_bias.str());
     }
+
+    // Expert-parallel GPU resources (only beneficial when mpi_world_size_ == 1)
+    // Keep it conservative to avoid creating too many streams.
+    num_expert_streams_ = (int)std::min<size_t>(8, NUM_EXPERTS);
+    expert_streams_.resize(num_expert_streams_);
+    expert_done_events_.resize(num_expert_streams_);
+    for (int i = 0; i < num_expert_streams_; i++) {
+        CHECK_CUDA(cudaStreamCreateWithFlags(&expert_streams_[i], cudaStreamNonBlocking));
+        CHECK_CUDA(cudaEventCreateWithFlags(&expert_done_events_[i], cudaEventDisableTiming));
+    }
+    CHECK_CUDA(cudaEventCreateWithFlags(&gather_done_event_, cudaEventDisableTiming));
+    expert_parallel_initialized_ = true;
 }
 
 SparseMoeBlock::~SparseMoeBlock() {
@@ -404,6 +436,14 @@ SparseMoeBlock::~SparseMoeBlock() {
     if (d_topk_weights_ != nullptr) CHECK_CUDA(cudaFree(d_topk_weights_));
     if (d_map_indices_ != nullptr) CHECK_CUDA(cudaFree(d_map_indices_));
     if (d_weights_ != nullptr) CHECK_CUDA(cudaFree(d_weights_));
+
+    if (gather_done_event_ != nullptr) CHECK_CUDA(cudaEventDestroy(gather_done_event_));
+    for (auto ev : expert_done_events_) {
+        if (ev != nullptr) CHECK_CUDA(cudaEventDestroy(ev));
+    }
+    for (auto st : expert_streams_) {
+        if (st != nullptr) CHECK_CUDA(cudaStreamDestroy(st));
+    }
 }
 
 void SparseMoeBlock::route_tokens(const Tensor& router_logits, 
@@ -501,26 +541,61 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
     int blocks = (total_assignments * hidden_size + threads - 1) / threads;
     gather_moe_input_kernel<<<blocks, threads>>>(x_flat.data(), sorted_input.data(), d_map_indices_, 
                                                  total_assignments, hidden_size);
+
+    // Mark gather completion for non-default streams
+    if (expert_parallel_initialized_ && mpi_world_size_ == 1 && num_expert_streams_ > 0) {
+        CHECK_CUDA(cudaEventRecord(gather_done_event_, 0));
+        for (int s = 0; s < num_expert_streams_; s++) {
+            CHECK_CUDA(cudaStreamWaitEvent(expert_streams_[s], gather_done_event_, 0));
+        }
+    }
     
     // 4. Batch Execution
     Tensor sorted_output({(size_t)total_assignments, hidden_size});
-    
-    for (size_t e = 0; e < NUM_EXPERTS; e++) {
-        int count = expert_counts[e];
-        if (count == 0) continue;
-        
-        int offset = expert_offsets[e];
-        
-        // Create views using constructor without copy
-        Tensor expert_in_view({(size_t)count, hidden_size}, 
-                              sorted_input.data() + offset * hidden_size, 
-                              false); 
-                              
-        Tensor expert_out_view({(size_t)count, hidden_size}, 
-                               sorted_output.data() + offset * hidden_size, 
-                               false);
-        
-        experts_[e].forward(expert_in_view, expert_out_view);
+
+    if (expert_parallel_initialized_ && mpi_world_size_ == 1 && num_expert_streams_ > 0) {
+        // Expert-parallel GPU execution via multiple streams (single-rank only)
+        for (size_t e = 0; e < NUM_EXPERTS; e++) {
+            int count = expert_counts[e];
+            if (count == 0) continue;
+
+            int offset = expert_offsets[e];
+            cudaStream_t stream = expert_streams_[(int)(e % (size_t)num_expert_streams_)];
+
+            Tensor expert_in_view({(size_t)count, hidden_size},
+                                  sorted_input.data() + offset * hidden_size,
+                                  false);
+
+            Tensor expert_out_view({(size_t)count, hidden_size},
+                                   sorted_output.data() + offset * hidden_size,
+                                   false);
+
+            experts_[e].forward(expert_in_view, expert_out_view, stream);
+        }
+
+        // Synchronize default stream before scatter
+        for (int s = 0; s < num_expert_streams_; s++) {
+            CHECK_CUDA(cudaEventRecord(expert_done_events_[s], expert_streams_[s]));
+            CHECK_CUDA(cudaStreamWaitEvent(0, expert_done_events_[s], 0));
+        }
+    } else {
+        // Fallback: sequential execution (e.g., tensor-parallel MPI ranks)
+        for (size_t e = 0; e < NUM_EXPERTS; e++) {
+            int count = expert_counts[e];
+            if (count == 0) continue;
+
+            int offset = expert_offsets[e];
+
+            Tensor expert_in_view({(size_t)count, hidden_size},
+                                  sorted_input.data() + offset * hidden_size,
+                                  false);
+
+            Tensor expert_out_view({(size_t)count, hidden_size},
+                                   sorted_output.data() + offset * hidden_size,
+                                   false);
+
+            experts_[e].forward(expert_in_view, expert_out_view);
+        }
     }
     
     // 5. Scatter (Accumulate)

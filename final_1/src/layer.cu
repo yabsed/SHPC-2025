@@ -533,7 +533,7 @@ void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
 }
 
 // [MODIFIED] Uses Multi-Row Kernel (4 rows per block)
-void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
+void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
     int M = a.size(0);
     int K = a.size(1);
     int N = b.size(0); // b is (N, K)
@@ -542,7 +542,7 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
     dim3 block(256);
     dim3 grid(CEIL_DIV(N, 4), M);
     
-    matmul_transposed_multi_row_kernel<<<grid, block>>>(a.data(), b.data(), c.data(), M, K, N);
+    matmul_transposed_multi_row_kernel<<<grid, block, 0, stream>>>(a.data(), b.data(), c.data(), M, K, N);
     CHECK_CUDA(cudaGetLastError());
 }
 
@@ -562,12 +562,12 @@ void add_scalar(const Tensor& a, float b, Tensor& c) {
     add_scalar_kernel_vec<<<blocks, threads>>>(a.data(), b, c.data(), n);
 }
 
-void mul(const Tensor& a, const Tensor& b, Tensor& c) {
+void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
     size_t n = a.size();
     int threads = 256;
     int vec_n = CEIL_DIV(n, 4);
     int blocks = CEIL_DIV(vec_n, threads);
-    mul_kernel_vec<<<blocks, threads>>>(a.data(), b.data(), c.data(), n);
+    mul_kernel_vec<<<blocks, threads, 0, stream>>>(a.data(), b.data(), c.data(), n);
 }
 
 void mul_scalar(const Tensor& a, float b, Tensor& c) {
@@ -585,12 +585,12 @@ void sigmoid(const Tensor& x, Tensor& y) {
     sigmoid_kernel<<<blocks, threads>>>(x.data(), y.data(), n);
 }
 
-void silu(const Tensor& x, Tensor& y) {
+void silu(const Tensor& x, Tensor& y, cudaStream_t stream) {
     size_t n = x.size();
     int threads = 256;
     int vec_n = CEIL_DIV(n, 4);
     int blocks = CEIL_DIV(vec_n, threads);
-    silu_kernel_vec<<<blocks, threads>>>(x.data(), y.data(), n);
+    silu_kernel_vec<<<blocks, threads, 0, stream>>>(x.data(), y.data(), n);
 }
 
 void softmax(const Tensor& x, Tensor& y, int dim) {

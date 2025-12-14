@@ -32,11 +32,19 @@ class MLP {
 public:
     MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file);
     void forward(const Tensor& x, Tensor& y);
+    void forward(const Tensor& x, Tensor& y, cudaStream_t stream);
     
 private:
     Tensor w1_;  // up projection
     Tensor w3_;  // gate projection
     Tensor w2_;  // down projection
+
+    // Workspace buffers (reduce per-forward cudaMalloc in MoE expert loop)
+    Tensor gate_storage_;
+    Tensor gate_silu_storage_;
+    Tensor up_storage_;
+    Tensor hidden_storage_;
+    Tensor y_storage_;
     
     // [TP 추가] Tensor Parallelism 상태
     int mpi_rank_;
@@ -67,6 +75,13 @@ private:
     // [TP 추가]
     int mpi_rank_;
     int mpi_world_size_;
+
+    // Expert-parallel GPU execution resources (single-rank only)
+    std::vector<cudaStream_t> expert_streams_;
+    std::vector<cudaEvent_t> expert_done_events_;
+    cudaEvent_t gather_done_event_ = nullptr;
+    int num_expert_streams_ = 0;
+    bool expert_parallel_initialized_ = false;
     
     void route_tokens(const Tensor& router_logits, std::vector<int>& top_k_indices,
                      std::vector<float>& top_k_weights);
