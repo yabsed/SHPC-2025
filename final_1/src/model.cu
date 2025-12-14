@@ -388,15 +388,59 @@ void tensor_allreduce_sum(Tensor& t, int rank, int world_size) {
     }
     const size_t bytes = count * sizeof(float);
 
+    // Optional: chunked CUDA-aware Allreduce to avoid MPI_ERR_TRUNCATE on large payloads.
+    // Enabled when SHPC_CUDA_AWARE_CHUNK_BYTES > 0.
+    size_t cuda_aware_chunk_bytes = 0;
+    if (const char* env_chunk = std::getenv("SHPC_CUDA_AWARE_CHUNK_BYTES")) {
+        long long v = std::atoll(env_chunk);
+        if (v > 0) cuda_aware_chunk_bytes = (size_t)v;
+    }
+
+    if (use_cuda_aware && cuda_aware_chunk_bytes > 0 && count > 0) {
+        size_t chunk_elems = cuda_aware_chunk_bytes / sizeof(float);
+        if (chunk_elems == 0) chunk_elems = 1;
+        if (chunk_elems > (size_t)INT_MAX) chunk_elems = (size_t)INT_MAX;
+
+        bool ok = true;
+        for (size_t off = 0; off < count; off += chunk_elems) {
+            int c = (int)std::min(chunk_elems, count - off);
+            int rc = MPI_Allreduce(MPI_IN_PLACE, t.data() + off, c, MPI_FLOAT, MPI_SUM, g_tp_comm);
+            if (rc != MPI_SUCCESS) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return;
+    }
+
     if (use_cuda_aware && cuda_aware_max_bytes > 0 && count <= (size_t)INT_MAX && bytes <= cuda_aware_max_bytes) {
         int rc = MPI_Allreduce(MPI_IN_PLACE, t.data(), (int)count, MPI_FLOAT, MPI_SUM, g_tp_comm);
         if (rc == MPI_SUCCESS) return;
     }
 
-    std::vector<float> host_buffer(count);
-    CHECK_CUDA(cudaMemcpy(host_buffer.data(), t.data(), count * sizeof(float), cudaMemcpyDeviceToHost));
-    MPI_Allreduce(MPI_IN_PLACE, host_buffer.data(), (int)count, MPI_FLOAT, MPI_SUM, g_tp_comm);
-    CHECK_CUDA(cudaMemcpy(t.data(), host_buffer.data(), count * sizeof(float), cudaMemcpyHostToDevice));
+    // Host-staging fallback (pinned buffer reused to reduce overhead)
+    struct PinnedHostBuffer {
+        float* ptr = nullptr;
+        size_t capacity = 0;
+        ~PinnedHostBuffer() {
+            if (ptr != nullptr) cudaFreeHost(ptr);
+        }
+        float* get(size_t n) {
+            if (n > capacity) {
+                if (ptr != nullptr) CHECK_CUDA(cudaFreeHost(ptr));
+                CHECK_CUDA(cudaMallocHost(&ptr, n * sizeof(float)));
+                capacity = n;
+            }
+            return ptr;
+        }
+    };
+
+    static thread_local PinnedHostBuffer host;
+    float* host_buffer = host.get(count);
+
+    CHECK_CUDA(cudaMemcpy(host_buffer, t.data(), bytes, cudaMemcpyDeviceToHost));
+    MPI_Allreduce(MPI_IN_PLACE, host_buffer, (int)count, MPI_FLOAT, MPI_SUM, g_tp_comm);
+    CHECK_CUDA(cudaMemcpy(t.data(), host_buffer, bytes, cudaMemcpyHostToDevice));
 }
 
 // ============================================================================
