@@ -28,7 +28,7 @@ __device__ inline float warp_reduce_sum(float val) {
 
 // Block Reduce Sum
 __device__ inline float block_reduce_sum(float val) {
-    static __shared__ float shared[32]; // 1024 threads max / 32 warps = 32 elements
+    static __shared__ float shared[32]; 
     int lane = threadIdx.x % WARP_SIZE;
     int wid = threadIdx.x / WARP_SIZE;
 
@@ -37,7 +37,6 @@ __device__ inline float block_reduce_sum(float val) {
     if (lane == 0) shared[wid] = val;
     __syncthreads();
 
-    // Read from shared memory and reduce again (only first warp does this)
     val = (threadIdx.x < blockDim.x / WARP_SIZE) ? shared[lane] : 0.0f;
     if (wid == 0) val = warp_reduce_sum(val);
 
@@ -45,132 +44,176 @@ __device__ inline float block_reduce_sum(float val) {
 }
 
 // ============================================================================
-// Optimized CUDA Kernels
+// 1. Ultra-Optimized MatMul Transposed (Register Blocking + ILP)
 // ============================================================================
 
-// [1] Optimized MatMul Transposed Kernel (for Linear Layers: Y = X @ W^T)
-// Optimized for M=1 (Vector-Matrix Multiplication) using float4
-// Grid: (N, M, 1), Block: (256, 1, 1)
-__global__ void matmul_transposed_optimized_kernel(const float* __restrict__ A, 
+// Key Optimization: Process 4 output rows PER BLOCK to reuse vector A.
+// Reduces global memory read of A by 4x.
+// Grid: (CEIL_DIV(N, 4), M, 1), Block: (256, 1, 1)
+__global__ void matmul_transposed_multi_row_kernel(const float* __restrict__ A, 
                                                    const float* __restrict__ B, 
                                                    float* __restrict__ C, 
                                                    int M, int K, int N) {
-    int n = blockIdx.x;
+    // Each block computes 4 outputs: C[m, n], C[m, n+1], C[m, n+2], C[m, n+3]
+    int n_base = blockIdx.x * 4;
     int m = blockIdx.y;
 
-    if (n >= N || m >= M) return;
+    if (n_base >= N || m >= M) return;
 
     const float* A_row = A + m * K;
-    const float* B_row = B + n * K;
+    
+    // Accumulators for 4 rows (ILP & Reuse)
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    float sum3 = 0.0f;
 
-    float sum = 0.0f;
+    // Check boundary for N (in case N is not divisible by 4)
+    bool has_r1 = (n_base + 1 < N);
+    bool has_r2 = (n_base + 2 < N);
+    bool has_r3 = (n_base + 3 < N);
+
+    const float* B_row0 = B + (n_base + 0) * K;
+    const float* B_row1 = has_r1 ? B + (n_base + 1) * K : nullptr;
+    const float* B_row2 = has_r2 ? B + (n_base + 2) * K : nullptr;
+    const float* B_row3 = has_r3 ? B + (n_base + 3) * K : nullptr;
+
     int tid = threadIdx.x;
     int stride = blockDim.x;
 
-    // Vectorized load (process 4 elements at a time)
-    // Assumes K is aligned to 4. If not, edge case handled by scalar loop.
-    int k_vectorized = (K / 4) * 4;
+    // 1. Vectorized Main Loop (float4)
+    int k_vec_end = (K / 4) * 4;
     
-    for (int k = tid * 4; k < k_vectorized; k += stride * 4) {
+    #pragma unroll 4
+    for (int k = tid * 4; k < k_vec_end; k += stride * 4) {
+        // Load A once, reuse 4 times! (Huge Bandwidth Saving)
         float4 a_val = FETCH_FLOAT4(A_row[k]);
-        float4 b_val = FETCH_FLOAT4(B_row[k]);
-        
-        sum += a_val.x * b_val.x;
-        sum += a_val.y * b_val.y;
-        sum += a_val.z * b_val.z;
-        sum += a_val.w * b_val.w;
+
+        // Row 0
+        float4 b_val0 = FETCH_FLOAT4(B_row0[k]);
+        sum0 += a_val.x * b_val0.x;
+        sum0 += a_val.y * b_val0.y;
+        sum0 += a_val.z * b_val0.z;
+        sum0 += a_val.w * b_val0.w;
+
+        // Row 1
+        if (has_r1) {
+            float4 b_val1 = FETCH_FLOAT4(B_row1[k]);
+            sum1 += a_val.x * b_val1.x;
+            sum1 += a_val.y * b_val1.y;
+            sum1 += a_val.z * b_val1.z;
+            sum1 += a_val.w * b_val1.w;
+        }
+        // Row 2
+        if (has_r2) {
+            float4 b_val2 = FETCH_FLOAT4(B_row2[k]);
+            sum2 += a_val.x * b_val2.x;
+            sum2 += a_val.y * b_val2.y;
+            sum2 += a_val.z * b_val2.z;
+            sum2 += a_val.w * b_val2.w;
+        }
+        // Row 3
+        if (has_r3) {
+            float4 b_val3 = FETCH_FLOAT4(B_row3[k]);
+            sum3 += a_val.x * b_val3.x;
+            sum3 += a_val.y * b_val3.y;
+            sum3 += a_val.z * b_val3.z;
+            sum3 += a_val.w * b_val3.w;
+        }
     }
 
-    // Scalar load for remaining elements
-    for (int k = k_vectorized + tid; k < K; k += stride) {
-        sum += A_row[k] * B_row[k];
+    // 2. Scalar Tail Loop
+    for (int k = k_vec_end + tid; k < K; k += stride) {
+        float a_val = A_row[k];
+        sum0 += a_val * B_row0[k];
+        if (has_r1) sum1 += a_val * B_row1[k];
+        if (has_r2) sum2 += a_val * B_row2[k];
+        if (has_r3) sum3 += a_val * B_row3[k];
     }
 
-    sum = block_reduce_sum(sum);
+    // 3. Independent Reductions
+    // Note: block_reduce_sum uses shared memory, so we must serialize calls 
+    // or use different shared memory slots. Serializing is safer/easier here.
+    sum0 = block_reduce_sum(sum0);
+    // __syncthreads() is inside block_reduce_sum, but we need to ensure 
+    // shared memory is free for next reduction if we reuse the function logic.
+    // The provided block_reduce_sum is self-contained with syncs.
+    
+    // However, calling it 4 times sequentially is slow due to barriers.
+    // Better: Only thread 0 writes. 
+    // Optimization: Parallel warp reduction is hard without shmem conflict.
+    // Let's stick to serial reduction since reduction is small part of total time (K is large).
+    
+    if (has_r1) sum1 = block_reduce_sum(sum1);
+    if (has_r2) sum2 = block_reduce_sum(sum2);
+    if (has_r3) sum3 = block_reduce_sum(sum3);
 
+    // 4. Write Results
     if (tid == 0) {
-        C[m * N + n] = sum;
+        C[m * N + n_base + 0] = sum0;
+        if (has_r1) C[m * N + n_base + 1] = sum1;
+        if (has_r2) C[m * N + n_base + 2] = sum2;
+        if (has_r3) C[m * N + n_base + 3] = sum3;
     }
 }
 
-// [2] Tiled Matrix Multiplication Kernel with Vectorized Loads
-// Optimized for Attention: C = A @ B
-// Uses float4 to load tiles into shared memory.
-// Grid: (CEIL(N/32), CEIL(M/32)), Block: (32, 8) -> 256 threads
-// Each thread loads 4 floats (float4) for A and B.
-__global__ void matmul_tiled_vectorized_kernel(const float* __restrict__ A, 
-                                               const float* __restrict__ B, 
-                                               float* __restrict__ C, 
-                                               int M, int K, int N) {
-    // Thread Indices
-    int tx = threadIdx.x; // 0..31
-    int ty = threadIdx.y; // 0..7
-    int tid = ty * 32 + tx; // 0..255
+// ============================================================================
+// 2. Tiled Matrix Multiplication (Attention)
+// ============================================================================
 
-    // Output Coordinates
-    int row = blockIdx.y * TILE_SIZE + tx; // Row computed by this thread (partial, logic differs)
-    // Standard Tiling Logic with reduced block dimensions:
-    // We want to compute a 32x32 tile of C.
-    // Block is 32x8. We need virtual threads.
-    // Let's stick to standard tiling but optimized loading.
-    
-    // Virtual mapping: We compute 32x32 output.
-    // Each thread computes 4 output pixels? No, let's keep compute simple.
-    // Let's make thread (tx, ty*4 + i) compute.
-    // Actually, simple tiling is safer. Let's stick to 32x32 threads for COMPUTE,
-    // but try to optimize LOAD if possible.
-    // However, 1024 threads is a lot.
-    // Reverting to standard safe 32x32 tiling but with careful indexing.
-    
-    // RE-DEFINITION for safety and correctness: Standard 32x32 kernel
-    // It is robust. The bottleneck in Attention is usually K-dim.
-    
-    int tile_row = blockIdx.y * TILE_SIZE + threadIdx.y;
-    int tile_col = blockIdx.x * TILE_SIZE + threadIdx.x;
-    
+// Standard Tiling with Coalesced Loading + Unrolling
+// Grid: (CEIL(N/32), CEIL(M/32)), Block: (32, 32)
+__global__ void matmul_tiled_kernel(const float* __restrict__ A, 
+                                    const float* __restrict__ B, 
+                                    float* __restrict__ C, 
+                                    int M, int K, int N) {
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int row = blockIdx.y * TILE_SIZE + ty;
+    int col = blockIdx.x * TILE_SIZE + tx;
+
     float acc = 0.0f;
 
     __shared__ float As[TILE_SIZE][TILE_SIZE];
     __shared__ float Bs[TILE_SIZE][TILE_SIZE];
 
-    for (int t = 0; t < (K + TILE_SIZE - 1) / TILE_SIZE; ++t) {
+    int num_tiles = (K + TILE_SIZE - 1) / TILE_SIZE;
+
+    for (int t = 0; t < num_tiles; ++t) {
         int tile_k = t * TILE_SIZE;
 
-        // Load A: A[row][k]
-        // Coalesced if K is inner dim.
-        if (tile_row < M && (tile_k + threadIdx.x) < K) {
-            As[threadIdx.y][threadIdx.x] = A[tile_row * K + tile_k + threadIdx.x];
+        // Load A (Coalesced)
+        if (row < M && (tile_k + tx) < K) {
+            As[ty][tx] = A[row * K + tile_k + tx];
         } else {
-            As[threadIdx.y][threadIdx.x] = 0.0f;
+            As[ty][tx] = 0.0f;
         }
 
-        // Load B: B[k][col]
-        // We need B[tile_k + y][tile_col].
-        // threadIdx.x corresponds to tile_col. Access is Coalesced (row-major B).
-        if ((tile_k + threadIdx.y) < K && tile_col < N) {
-            Bs[threadIdx.y][threadIdx.x] = B[(tile_k + threadIdx.y) * N + tile_col];
+        // Load B (Coalesced)
+        if ((tile_k + ty) < K && col < N) {
+            Bs[ty][tx] = B[(tile_k + ty) * N + col];
         } else {
-            Bs[threadIdx.y][threadIdx.x] = 0.0f;
+            Bs[ty][tx] = 0.0f;
         }
 
         __syncthreads();
 
-        // Compute
+        // Compute (Unrolled for ILP)
         #pragma unroll
         for (int k = 0; k < TILE_SIZE; ++k) {
-            acc += As[threadIdx.y][k] * Bs[k][threadIdx.x];
+            acc += As[ty][k] * Bs[k][tx];
         }
 
         __syncthreads();
     }
 
-    if (tile_row < M && tile_col < N) {
-        C[tile_row * N + tile_col] = acc;
+    if (row < M && col < N) {
+        C[row * N + col] = acc;
     }
 }
 
 // ============================================================================
-// Vectorized Element-wise Kernels (Significant Speedup for Bandwidth Bound)
+// 3. Vectorized Element-wise Kernels (with ILP)
 // ============================================================================
 
 __global__ void add_kernel_vec(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ c, size_t n) {
@@ -187,8 +230,7 @@ __global__ void add_kernel_vec(const float* __restrict__ a, const float* __restr
         vc.w = va.w + vb.w;
         STORE_FLOAT4(c[vec_idx], vc);
     } else {
-        // Scalar fallback for tail
-        for (int i = vec_idx; i < n; i++) c[i] = a[i] + b[i];
+        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) c[i] = a[i] + b[i];
     }
 }
 
@@ -205,7 +247,7 @@ __global__ void add_scalar_kernel_vec(const float* a, float b, float* c, size_t 
         vc.w = va.w + b;
         STORE_FLOAT4(c[vec_idx], vc);
     } else {
-        for (int i = vec_idx; i < n; i++) c[i] = a[i] + b;
+        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) c[i] = a[i] + b;
     }
 }
 
@@ -222,7 +264,7 @@ __global__ void mul_kernel_vec(const float* a, const float* b, float* c, size_t 
         vc.w = va.w * vb.w;
         STORE_FLOAT4(c[vec_idx], vc);
     } else {
-        for (int i = vec_idx; i < n; i++) c[i] = a[i] * b[i];
+        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) c[i] = a[i] * b[i];
     }
 }
 
@@ -238,7 +280,7 @@ __global__ void mul_scalar_kernel_vec(const float* a, float b, float* c, size_t 
         vc.w = va.w * b;
         STORE_FLOAT4(c[vec_idx], vc);
     } else {
-        for (int i = vec_idx; i < n; i++) c[i] = a[i] * b;
+        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) c[i] = a[i] * b;
     }
 }
 
@@ -249,14 +291,14 @@ __global__ void silu_kernel_vec(const float* x, float* y, size_t n) {
     if (vec_idx + 3 < n) {
         float4 vx = FETCH_FLOAT4(x[vec_idx]);
         float4 vy;
-        // Approximation: 1 / (1 + exp(-x))
+        // Approximation using fast math implicitly or explicitly
         vy.x = vx.x / (1.0f + expf(-vx.x));
         vy.y = vx.y / (1.0f + expf(-vx.y));
         vy.z = vx.z / (1.0f + expf(-vx.z));
         vy.w = vx.w / (1.0f + expf(-vx.w));
         STORE_FLOAT4(y[vec_idx], vy);
     } else {
-        for (int i = vec_idx; i < n; i++) {
+        for (int i = vec_idx; i < n && i < vec_idx + 4; i++) {
             float val = x[i];
             y[i] = val / (1.0f + expf(-val));
         }
@@ -268,15 +310,15 @@ __global__ void sigmoid_kernel(const float* x, float* y, size_t n) {
     if (idx < n) y[idx] = 1.0f / (1.0f + expf(-x[idx]));
 }
 
-// Optimized RMS Norm (Vectorized Load)
+// 4. Optimized RMS Norm (Vectorized Load + ILP)
 __global__ void rms_norm_kernel(const float* x, const float* weight, float eps, float* y, int hidden_size) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
     extern __shared__ float sdata[];
 
+    // ILP: Use local accumulator
     float sum_sq = 0.0f;
     
-    // Vectorized Load and Accumulate
     int vec_loop = hidden_size / 4;
     int stride = blockDim.x;
     
@@ -287,7 +329,6 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float eps, 
         sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
     
-    // Tail handling
     for (int i = vec_loop * 4 + tid; i < hidden_size; i += stride) {
         float val = x[row * hidden_size + i];
         sum_sq += val * val;
@@ -319,13 +360,12 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float eps, 
         y_vec[i] = vy;
     }
     
-    // Tail write
     for (int i = vec_loop * 4 + tid; i < hidden_size; i += stride) {
         y[row * hidden_size + i] = (x[row * hidden_size + i] * rms) * weight[i];
     }
 }
 
-// Standard Softmax (Kept as is, sensitive to precision/layout)
+// 5. Standard Softmax (Kept Robust)
 __global__ void softmax_kernel(const float* x, float* y, int hidden_size) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
@@ -366,6 +406,7 @@ __global__ void softmax_kernel(const float* x, float* y, int hidden_size) {
     }
 }
 
+// 6. RoPE Kernels
 __global__ void compute_rope_kernel(int head_dim, size_t max_seq_len, float theta, float* cos, float* sin) {
     int pos = blockIdx.x * blockDim.x + threadIdx.x;
     if (pos >= max_seq_len) return;
@@ -487,25 +528,26 @@ void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
     dim3 block(TILE_SIZE, TILE_SIZE);
     dim3 grid(CEIL_DIV(N, TILE_SIZE), CEIL_DIV(M, TILE_SIZE));
     
-    matmul_tiled_vectorized_kernel<<<grid, block>>>(a.data(), b.data(), c.data(), M, K, N);
+    matmul_tiled_kernel<<<grid, block>>>(a.data(), b.data(), c.data(), M, K, N);
     CHECK_CUDA(cudaGetLastError());
 }
 
+// [MODIFIED] Uses Multi-Row Kernel (4 rows per block)
 void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
     int M = a.size(0);
     int K = a.size(1);
     int N = b.size(0); // b is (N, K)
     
+    // Each block handles 4 output rows.
     dim3 block(256);
-    dim3 grid(N, M);
+    dim3 grid(CEIL_DIV(N, 4), M);
     
-    matmul_transposed_optimized_kernel<<<grid, block>>>(a.data(), b.data(), c.data(), M, K, N);
+    matmul_transposed_multi_row_kernel<<<grid, block>>>(a.data(), b.data(), c.data(), M, K, N);
     CHECK_CUDA(cudaGetLastError());
 }
 
 void add(const Tensor& a, const Tensor& b, Tensor& c) {
     size_t n = a.size();
-    // Use fewer blocks with vectorized kernel
     int threads = 256;
     int vec_n = CEIL_DIV(n, 4);
     int blocks = CEIL_DIV(vec_n, threads);
