@@ -103,6 +103,15 @@ void parse_args(int argc, char **argv) {
         break;
     }
   }
+
+    if (num_samples <= 0) {
+        int mpi_rank;
+        MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+        if (mpi_rank == 0) {
+            fprintf(stderr, "ERROR: -n must be >= 1 (got %d)\n", num_samples);
+        }
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
   
   int mpi_rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
@@ -176,6 +185,19 @@ int main(int argc, char* argv[]) {
         total_samples = read_int32(infile);
         seq_length = read_int32(infile);
 
+        if (total_samples <= 0 || seq_length <= 0) {
+            fprintf(stderr, "Invalid input file header: total_samples=%d seq_length=%d\n",
+                    total_samples, seq_length);
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+
+        if (num_samples > total_samples) {
+            fprintf(stderr,
+                    "WARNING: requested num_samples=%d > total_samples=%d; clamping to %d\n",
+                    num_samples, total_samples, total_samples);
+            num_samples = total_samples;
+        }
+
         fprintf(stdout, "Done!\n");
         fprintf(stdout, "Input file info:\n");
         fprintf(stdout, "  Total samples: %d\n", total_samples);
@@ -184,10 +206,15 @@ int main(int argc, char* argv[]) {
         fprintf(stdout, "\n");
 
         CHECK_CUDA(cudaMallocHost(&inputs_host, num_samples * seq_length * sizeof(int)));
-        
+
         for (int i = 0; i < num_samples; i++) {
             std::vector<int32_t> temp_input(seq_length);
             infile.read(reinterpret_cast<char*>(temp_input.data()), seq_length * sizeof(int32_t));
+            if (!infile) {
+                fprintf(stderr, "Failed to read sample %d (seq_length=%d) from %s\n",
+                        i, seq_length, input_file.c_str());
+                MPI_Abort(MPI_COMM_WORLD, 1);
+            }
             for (int j = 0; j < seq_length; j++) {
                 inputs_host[i * seq_length + j] = static_cast<int>(temp_input[j]);
             }
@@ -199,6 +226,7 @@ int main(int argc, char* argv[]) {
     
     // 2. Broadcast Input Metadata
     MPI_Bcast(&seq_length, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&num_samples, 1, MPI_INT, 0, MPI_COMM_WORLD);
     
     // 3. Broadcast Input Data (To all ranks)
     // All ranks need the full input to replicate processing or slice if needed.
