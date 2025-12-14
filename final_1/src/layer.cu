@@ -80,38 +80,43 @@ void matmul_transposed_tiled_kernel(const float* __restrict__ A,
     int write_idx = 0;
     int read_idx = 0;
 
-    // Load first tile into buffer 0
-    // Load A tile: A is (M, K), load BM rows × BK columns
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int t_idx = tid * 8 + i;
-        int row = t_idx / BK;  // 0..127
-        int col = t_idx % BK;  // 0..15
+    // Vectorized loading indices
+    int t_row = tid / 2;       // 0..127
+    int t_col = (tid % 2) * 8; // 0 or 8
 
+    // Load first tile into buffer 0
+    {
+        // Load A tile
+        int row = t_row;
+        int col = t_col;
         int g_r = A_row_base + row;
         int g_c = col;
 
-        if (g_r < M && g_c < K)
-            As[0][col][row] = A[g_r * K + g_c];
-        else
-            As[0][col][row] = 0.0f;
-    }
+        if (g_r < M) {
+            float4 v1 = reinterpret_cast<const float4*>(&A[g_r * K + g_c])[0];
+            float4 v2 = reinterpret_cast<const float4*>(&A[g_r * K + g_c + 4])[0];
+            As[0][col + 0][row] = v1.x; As[0][col + 1][row] = v1.y;
+            As[0][col + 2][row] = v1.z; As[0][col + 3][row] = v1.w;
+            As[0][col + 4][row] = v2.x; As[0][col + 5][row] = v2.y;
+            As[0][col + 6][row] = v2.z; As[0][col + 7][row] = v2.w;
+        } else {
+            for (int i = 0; i < 8; ++i) As[0][col + i][row] = 0.0f;
+        }
 
-    // Load B tile: B is (N, K), we want BN rows × BK columns
-    // B[n][k] = B[n * K + k], we load into Bs[k][n]
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int t_idx = tid * 8 + i;
-        int row = t_idx / BN;  // 0..15 (K dimension)
-        int col = t_idx % BN;  // 0..127 (N dimension)
+        // Load B tile
+        int g_n = B_row_base + row;
+        int g_k = col;
 
-        int g_n = B_row_base + col;  // N index
-        int g_k = row;               // K index
-
-        if (g_n < N && g_k < K)
-            Bs[0][row][col] = B[g_n * K + g_k];
-        else
-            Bs[0][row][col] = 0.0f;
+        if (g_n < N) {
+            float4 v1 = reinterpret_cast<const float4*>(&B[g_n * K + g_k])[0];
+            float4 v2 = reinterpret_cast<const float4*>(&B[g_n * K + g_k + 4])[0];
+            Bs[0][col + 0][row] = v1.x; Bs[0][col + 1][row] = v1.y;
+            Bs[0][col + 2][row] = v1.z; Bs[0][col + 3][row] = v1.w;
+            Bs[0][col + 4][row] = v2.x; Bs[0][col + 5][row] = v2.y;
+            Bs[0][col + 6][row] = v2.z; Bs[0][col + 7][row] = v2.w;
+        } else {
+            for (int i = 0; i < 8; ++i) Bs[0][col + i][row] = 0.0f;
+        }
     }
 
     __syncthreads();
@@ -134,35 +139,41 @@ void matmul_transposed_tiled_kernel(const float* __restrict__ A,
         }
 
         // Load next A tile
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            int t_idx = tid * 8 + i;
-            int row = t_idx / BK;
-            int col = t_idx % BK;
-
+        {
+            int row = t_row;
+            int col = t_col;
             int g_r = A_row_base + row;
-            int g_c = k + col;
+            int g_c = k + col; // Next tile
 
-            if (g_r < M && g_c < K)
-                As[write_idx][col][row] = A[g_r * K + g_c];
-            else
-                As[write_idx][col][row] = 0.0f;
+            if (g_r < M && g_c < K) { // Check K boundary for safety
+                float4 v1 = reinterpret_cast<const float4*>(&A[g_r * K + g_c])[0];
+                float4 v2 = reinterpret_cast<const float4*>(&A[g_r * K + g_c + 4])[0];
+                As[write_idx][col + 0][row] = v1.x; As[write_idx][col + 1][row] = v1.y;
+                As[write_idx][col + 2][row] = v1.z; As[write_idx][col + 3][row] = v1.w;
+                As[write_idx][col + 4][row] = v2.x; As[write_idx][col + 5][row] = v2.y;
+                As[write_idx][col + 6][row] = v2.z; As[write_idx][col + 7][row] = v2.w;
+            } else {
+                for (int i = 0; i < 8; ++i) As[write_idx][col + i][row] = 0.0f;
+            }
         }
 
         // Load next B tile
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            int t_idx = tid * 8 + i;
-            int row = t_idx / BN;
-            int col = t_idx % BN;
+        {
+            int row = t_row;
+            int col = t_col;
+            int g_n = B_row_base + row;
+            int g_k = k + col; // Next tile
 
-            int g_n = B_row_base + col;
-            int g_k = k + row;
-
-            if (g_n < N && g_k < K)
-                Bs[write_idx][row][col] = B[g_n * K + g_k];
-            else
-                Bs[write_idx][row][col] = 0.0f;
+            if (g_n < N && g_k < K) {
+                float4 v1 = reinterpret_cast<const float4*>(&B[g_n * K + g_k])[0];
+                float4 v2 = reinterpret_cast<const float4*>(&B[g_n * K + g_k + 4])[0];
+                Bs[write_idx][col + 0][row] = v1.x; Bs[write_idx][col + 1][row] = v1.y;
+                Bs[write_idx][col + 2][row] = v1.z; Bs[write_idx][col + 3][row] = v1.w;
+                Bs[write_idx][col + 4][row] = v2.x; Bs[write_idx][col + 5][row] = v2.y;
+                Bs[write_idx][col + 6][row] = v2.z; Bs[write_idx][col + 7][row] = v2.w;
+            } else {
+                for (int i = 0; i < 8; ++i) Bs[write_idx][col + i][row] = 0.0f;
+            }
         }
 
         __syncthreads();
