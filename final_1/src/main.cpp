@@ -9,6 +9,7 @@
 #include <vector>
 #include <cstring>
 #include <cmath>
+#include <cstdlib>
 #include <unistd.h>
 
 static int num_samples = 1;
@@ -20,6 +21,27 @@ double get_time() {
   clock_gettime(CLOCK_MONOTONIC, &tv);
 
   return tv.tv_sec + tv.tv_nsec * 1e-9;
+}
+
+static int get_local_rank() {
+    const char* env_vars[] = {
+            "OMPI_COMM_WORLD_LOCAL_RANK",  // OpenMPI
+            "MV2_COMM_WORLD_LOCAL_RANK",   // MVAPICH2
+            "SLURM_LOCALID",               // Slurm
+            "PMI_LOCAL_RANK"               // PMI
+    };
+
+    for (const char* var : env_vars) {
+        const char* val = std::getenv(var);
+        if (val && *val) return std::atoi(val);
+    }
+
+    int local_rank = 0;
+    MPI_Comm local_comm;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &local_comm);
+    MPI_Comm_rank(local_comm, &local_rank);
+    MPI_Comm_free(&local_comm);
+    return local_rank;
 }
 
 // Helper function to read int32 from file
@@ -97,8 +119,15 @@ int main(int argc, char* argv[]) {
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
     
-    // [GPU Setup] Assign GPU to MPI Rank
-    CHECK_CUDA(cudaSetDevice(mpi_rank));
+    // [GPU Setup] Assign GPU by *node-local rank* (not global rank)
+    int local_rank = get_local_rank();
+    int device_count = 0;
+    CHECK_CUDA(cudaGetDeviceCount(&device_count));
+    if (device_count <= 0) {
+        fprintf(stderr, "No CUDA devices found on rank %d\n", mpi_rank);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    CHECK_CUDA(cudaSetDevice(local_rank % device_count));
 
     parse_args(argc, argv);
     

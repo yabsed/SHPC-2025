@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <random>
 #include <cstring>
+#include <cstdlib>
+#include <climits>
 #include <mpi.h>
 #include <cuda_runtime.h>
 
@@ -290,9 +292,20 @@ Tensor load_and_slice_tensor(const std::string& name, SliceType slice_type, int 
 void tensor_allreduce_sum(Tensor& t, int rank, int world_size) {
     if (world_size == 1) return;
     size_t count = t.size();
+
+    const char* enable_cuda_aware = std::getenv("SHPC_CUDA_AWARE_MPI");
+    const char* disable_cuda_aware = std::getenv("SHPC_DISABLE_CUDA_AWARE_MPI");
+    bool use_cuda_aware = (enable_cuda_aware && std::strcmp(enable_cuda_aware, "0") != 0) &&
+                          !(disable_cuda_aware && std::strcmp(disable_cuda_aware, "0") != 0);
+
+    if (use_cuda_aware && count <= (size_t)INT_MAX) {
+        int rc = MPI_Allreduce(MPI_IN_PLACE, t.data(), (int)count, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+        if (rc == MPI_SUCCESS) return;
+    }
+
     std::vector<float> host_buffer(count);
     CHECK_CUDA(cudaMemcpy(host_buffer.data(), t.data(), count * sizeof(float), cudaMemcpyDeviceToHost));
-    MPI_Allreduce(MPI_IN_PLACE, host_buffer.data(), count, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, host_buffer.data(), (int)count, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
     CHECK_CUDA(cudaMemcpy(t.data(), host_buffer.data(), count * sizeof(float), cudaMemcpyHostToDevice));
 }
 
