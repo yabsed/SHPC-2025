@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cfloat>
+#include <unordered_map>
 
 // ============================================================================
 // Macros & Helper Functions
@@ -20,13 +21,24 @@
         }                                                                       \
     } while (0)
 
-static inline cublasHandle_t get_cublas_handle() {
-    static cublasHandle_t handle = [] {
-        cublasHandle_t h;
-        CHECK_CUBLAS(cublasCreate(&h));
-        return h;
-    }();
-    return handle;
+static inline cublasHandle_t get_cublas_handle_for_stream(cudaStream_t stream) {
+    struct Pool {
+        std::unordered_map<uintptr_t, cublasHandle_t> handles;
+        ~Pool() {
+            for (auto& kv : handles) cublasDestroy(kv.second);
+        }
+    };
+
+    static thread_local Pool pool;
+    const uintptr_t key = reinterpret_cast<uintptr_t>(stream);
+    auto it = pool.handles.find(key);
+    if (it != pool.handles.end()) return it->second;
+
+    cublasHandle_t h;
+    CHECK_CUBLAS(cublasCreate(&h));
+    CHECK_CUBLAS(cublasSetStream(h, stream));
+    pool.handles.emplace(key, h);
+    return h;
 }
 
 // Vectorized Memory Access Helper
@@ -72,6 +84,44 @@ __global__ void silu_kernel_vec(const float* x, float* y, size_t n) {
             vx.x / (1.0f + expf(-vx.x)), vx.y / (1.0f + expf(-vx.y)),
             vx.z / (1.0f + expf(-vx.z)), vx.w / (1.0f + expf(-vx.w))));
     } else for (int i = idx; i < n && i < idx + 4; i++) y[i] = x[i] / (1.0f + expf(-x[i]));
+}
+
+__global__ void silu_mul_inplace_kernel_vec(float* gate, const float* up, size_t n) {
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        float4 vg = FETCH_FLOAT4(gate[idx]);
+        float4 vu = FETCH_FLOAT4(up[idx]);
+        float4 vo;
+        vo.x = (vg.x / (1.0f + expf(-vg.x))) * vu.x;
+        vo.y = (vg.y / (1.0f + expf(-vg.y))) * vu.y;
+        vo.z = (vg.z / (1.0f + expf(-vg.z))) * vu.z;
+        vo.w = (vg.w / (1.0f + expf(-vg.w))) * vu.w;
+        STORE_FLOAT4(gate[idx], vo);
+    } else {
+        for (int i = idx; i < n && i < idx + 4; i++) {
+            float g = gate[i];
+            gate[i] = (g / (1.0f + expf(-g))) * up[i];
+        }
+    }
+}
+
+__global__ void silu_mul_kernel_vec(const float* gate, const float* up, float* out, size_t n) {
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        float4 vg = FETCH_FLOAT4(gate[idx]);
+        float4 vu = FETCH_FLOAT4(up[idx]);
+        float4 vo;
+        vo.x = (vg.x / (1.0f + expf(-vg.x))) * vu.x;
+        vo.y = (vg.y / (1.0f + expf(-vg.y))) * vu.y;
+        vo.z = (vg.z / (1.0f + expf(-vg.z))) * vu.z;
+        vo.w = (vg.w / (1.0f + expf(-vg.w))) * vu.w;
+        STORE_FLOAT4(out[idx], vo);
+    } else {
+        for (int i = idx; i < n && i < idx + 4; i++) {
+            float g = gate[i];
+            out[i] = (g / (1.0f + expf(-g))) * up[i];
+        }
+    }
 }
 
 __global__ void sigmoid_kernel(const float* x, float* y, size_t n) {
@@ -252,8 +302,7 @@ namespace tensor_ops {
 void matmul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
     int M = (int)a.size(0), K = (int)a.size(1), N = (int)b.size(1);
     const float alpha = 1.0f, beta = 0.0f;
-    cublasHandle_t h = get_cublas_handle();
-    CHECK_CUBLAS(cublasSetStream(h, stream));
+    cublasHandle_t h = get_cublas_handle_for_stream(stream);
     CHECK_CUBLAS(cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N,
                              N, M, K,
                              &alpha,
@@ -268,8 +317,7 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t
     // C^T = B * A^T. With row-major storage, treat B as col-major (K,N) then op(T) -> (N,K).
     int M = (int)a.size(0), K = (int)a.size(1), N = (int)b.size(0);
     const float alpha = 1.0f, beta = 0.0f;
-    cublasHandle_t h = get_cublas_handle();
-    CHECK_CUBLAS(cublasSetStream(h, stream));
+    cublasHandle_t h = get_cublas_handle_for_stream(stream);
     CHECK_CUBLAS(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N,
                              N, M, K,
                              &alpha,
@@ -287,6 +335,16 @@ void add_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) { VEC_
 void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(mul_kernel_vec, a.size(), a.data(), b.data(), c.data()); }
 void mul_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(mul_scalar_kernel_vec, a.size(), a.data(), b, c.data()); }
 void silu(const Tensor& x, Tensor& y, cudaStream_t stream) { VEC_LAUNCH(silu_kernel_vec, x.size(), x.data(), y.data()); }
+
+void silu_mul_inplace(Tensor& gate_inout, const Tensor& up, cudaStream_t stream) {
+    // gate_inout and up must have same size.
+    VEC_LAUNCH(silu_mul_inplace_kernel_vec, gate_inout.size(), gate_inout.data(), up.data());
+}
+
+void silu_mul(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream) {
+    // gate and up and out must have same size.
+    VEC_LAUNCH(silu_mul_kernel_vec, gate.size(), gate.data(), up.data(), out.data());
+}
 
 void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream) {
     sigmoid_kernel<<<CEIL_DIV(x.size(), 256), 256, 0, stream>>>(x.data(), y.data(), x.size());

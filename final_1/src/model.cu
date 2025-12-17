@@ -13,6 +13,7 @@
 #include <cub/cub.cuh>
 #include <cmath>
 #include <vector>
+#include <unordered_map>
 
 extern MPI_Comm g_pp_comm;
 
@@ -612,46 +613,44 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     
     // Create 2D view for calculation
     Tensor x_flat = (x.ndim() == 3) ? x.view({num_tokens, hidden_size}) : x;
-    
-    // [Thread Safety Fix]
-    // Use static thread_local buffers instead of class members to prevent race conditions 
-    // when multiple OpenMP threads call forward() on the same MLP object.
-    static thread_local Tensor tls_gate_storage;
-    static thread_local Tensor tls_gate_silu_storage;
-    static thread_local Tensor tls_up_storage;
-    static thread_local Tensor tls_hidden_storage;
-    static thread_local Tensor tls_y_storage;
 
-    // Resize buffers if needed (simple capacity check)
-    auto ensure_size = [](Tensor& t, size_t rows, size_t cols) {
-        if (t.size() == 0 || t.size(0) < rows || t.size(1) != cols) {
-            t = Tensor({rows, cols});
+    // Per-stream temporary buffers: keeps exact math while allowing concurrent
+    // execution on multiple CUDA streams (e.g., expert-parallel MoE) safely.
+    struct MlpStreamWorkspace {
+        Tensor gate_storage;
+        Tensor up_storage;
+        Tensor hidden_storage;
+        Tensor y_storage;
+
+        void ensure(size_t rows, size_t hidden_cols, size_t inter_cols) {
+            auto ensure2d = [](Tensor& t, size_t r, size_t c) {
+                if (t.size() == 0 || t.size(0) < r || t.size(1) != c) t = Tensor({r, c});
+            };
+            ensure2d(gate_storage, rows, inter_cols);
+            ensure2d(up_storage, rows, inter_cols);
+            ensure2d(hidden_storage, rows, inter_cols);
+            ensure2d(y_storage, rows, hidden_cols);
         }
     };
 
-    ensure_size(tls_gate_storage, num_tokens, intermediate_size_local);
-    ensure_size(tls_gate_silu_storage, num_tokens, intermediate_size_local);
-    ensure_size(tls_up_storage, num_tokens, intermediate_size_local);
-    ensure_size(tls_hidden_storage, num_tokens, intermediate_size_local);
-    ensure_size(tls_y_storage, num_tokens, hidden_size);
+    static thread_local std::unordered_map<uintptr_t, MlpStreamWorkspace> ws_by_stream;
+    MlpStreamWorkspace& ws = ws_by_stream[reinterpret_cast<uintptr_t>(stream)];
+    ws.ensure(num_tokens, hidden_size, intermediate_size_local);
 
     // 1. Column Parallel Part (W1, W3)
-    Tensor gate({num_tokens, intermediate_size_local}, tls_gate_storage.data(), false);
+    Tensor gate({num_tokens, intermediate_size_local}, ws.gate_storage.data(), false);
     tensor_ops::matmul_transposed(x_flat, w1_, gate, stream);
-    
-    Tensor gate_silu({num_tokens, intermediate_size_local}, tls_gate_silu_storage.data(), false);
-    tensor_ops::silu(gate, gate_silu, stream);
-    
-    Tensor up({num_tokens, intermediate_size_local}, tls_up_storage.data(), false);
+
+    Tensor up({num_tokens, intermediate_size_local}, ws.up_storage.data(), false);
     tensor_ops::matmul_transposed(x_flat, w3_, up, stream);
-    
-    Tensor hidden({num_tokens, intermediate_size_local}, tls_hidden_storage.data(), false);
-    tensor_ops::mul(gate_silu, up, hidden, stream);
-    
+
+    Tensor hidden({num_tokens, intermediate_size_local}, ws.hidden_storage.data(), false);
+    tensor_ops::silu_mul(gate, up, hidden, stream);
+
     // 2. Row Parallel Part (W2)
-    Tensor y_flat({num_tokens, hidden_size}, tls_y_storage.data(), false);
+    Tensor y_flat({num_tokens, hidden_size}, ws.y_storage.data(), false);
     tensor_ops::matmul_transposed(hidden, w2_, y_flat, stream);
-    
+
     if (y.size() == 0) {
         y = Tensor(x.shape());
     }
@@ -886,12 +885,8 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(x_flat.data(), ws.d_sorted_input, ws.d_map_indices, 
                                                             total_assignments, hidden_size);
 
-    // NOTE: Expert-parallel execution via multiple CUDA streams is intentionally disabled.
-    // `MLP::forward` uses thread_local temporary buffers; launching multiple experts concurrently
-    // on different streams within the same CPU thread can alias those buffers and corrupt results.
-    
-    // 8. Batch Execution
-    // Sync metadata
+    // 8. Expert Execution
+    // Sync metadata (small D2H); required to know expert counts/offsets.
     CHECK_CUDA(cudaStreamSynchronize(ws.meta_stream));
 
     std::vector<int> expert_offsets(NUM_EXPERTS);
@@ -901,15 +896,14 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
         expert_offsets[i] = ws.h_expert_offsets[i];
     }
 
-    // Always run experts sequentially on the provided stream.
     for (size_t e = 0; e < NUM_EXPERTS; e++) {
         int count = expert_counts[e];
         if (count == 0) continue;
         int offset = expert_offsets[e];
 
         // Raw pointers wrapped as Tensor views (copy=false).
-        Tensor expert_in_view({(size_t)count, hidden_size}, ws.d_sorted_input + offset * hidden_size, false);
-        Tensor expert_out_view({(size_t)count, hidden_size}, ws.d_sorted_output + offset * hidden_size, false);
+        Tensor expert_in_view({(size_t)count, hidden_size}, ws.d_sorted_input + (size_t)offset * hidden_size, false);
+        Tensor expert_out_view({(size_t)count, hidden_size}, ws.d_sorted_output + (size_t)offset * hidden_size, false);
 
         experts_[e].forward(expert_in_view, expert_out_view, stream);
     }

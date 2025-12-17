@@ -38,7 +38,7 @@ private:
     Tensor w3_;  // gate projection
     Tensor w2_;  // down projection
 
-    // (Implementation uses thread-local workspaces for thread safety)
+    // (Implementation caches temporary buffers per CUDA stream for safe expert-parallelism)
 };
 
 // Sparse MoE Block

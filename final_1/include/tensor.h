@@ -116,6 +116,10 @@ namespace tensor_ops {
     // Activation functions
     void silu(const Tensor& x, Tensor& y, cudaStream_t stream = 0); // SiLU(x) = x * sigmoid(x)
     void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream = 0);
+
+    // Fused elementwise ops
+    void silu_mul_inplace(Tensor& gate_inout, const Tensor& up, cudaStream_t stream = 0); // gate = SiLU(gate) * up
+    void silu_mul(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream = 0); // out = SiLU(gate) * up
     void softmax(const Tensor& x, Tensor& y, int dim, cudaStream_t stream = 0);
     
     // Normalization
