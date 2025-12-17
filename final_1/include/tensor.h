@@ -93,7 +93,7 @@ private:
     size_t size_;
     float* data_;     // Points to Device Memory (GPU)
     bool owns_data_;
-  int device_;      // CUDA device id associated with data_ (valid when data_ != nullptr)
+    int device_;      // CUDA device id associated with data_ (valid when data_ != nullptr)
     
     void allocate();   // Uses cudaMalloc
     void deallocate(); // Uses cudaFree
@@ -132,4 +132,10 @@ namespace tensor_ops {
     // Convolution
     void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias,
                        Tensor& y, cudaStream_t stream = 0);
+
+    // [NEW] Fused Flash Attention Interface
+    // Computes Attention(Q, K, V) = Softmax(Q * K^T / sqrt(d)) * V
+    // Optimized to reduce global memory I/O by fusing MatMul and Softmax.
+    void fused_attention(const Tensor& q, const Tensor& k, const Tensor& v, 
+                         Tensor& output, float scale, cudaStream_t stream = 0);
 }

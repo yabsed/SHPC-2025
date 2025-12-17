@@ -26,31 +26,9 @@ __device__ inline float warp_reduce_sum(float val) {
     return val;
 }
 
-// Block Reduce Sum
-__device__ inline float block_reduce_sum(float val) {
-    static __shared__ float shared[32]; 
-    int lane = threadIdx.x % WARP_SIZE;
-    int wid = threadIdx.x / WARP_SIZE;
-
-    val = warp_reduce_sum(val);
-
-    if (lane == 0) shared[wid] = val;
-    __syncthreads();
-
-    val = (threadIdx.x < blockDim.x / WARP_SIZE) ? shared[lane] : 0.0f;
-    if (wid == 0) val = warp_reduce_sum(val);
-
-    return val;
-}
-
 // ============================================================================
-// 1. High-Performance MatMul Transposed (Tiled + Register Blocking + Double Buffering)
+// 1. High-Performance MatMul Transposed (Keep this for MLP)
 // ============================================================================
-
-// C = A × B^T where A is (M, K) and B is (N, K) stored row-major
-// Each block computes a 128×128 tile of C
-// Each thread computes an 8×8 sub-tile
-// Double buffering hides memory latency
 
 #define BM 128
 #define BN 128
@@ -63,11 +41,9 @@ void matmul_transposed_tiled_kernel(const float* __restrict__ A,
                                     const float* __restrict__ B,
                                     float* __restrict__ C,
                                     int M, int K, int N) {
-    // Shared memory with double buffering
     __shared__ float As[2][BK][BM];
     __shared__ float Bs[2][BK][BN];
 
-    // Accumulators in registers (8×8 per thread)
     float accum[TM][TN] = {0.0f};
 
     int tid = threadIdx.y * blockDim.x + threadIdx.x;
@@ -75,23 +51,18 @@ void matmul_transposed_tiled_kernel(const float* __restrict__ A,
     int by = blockIdx.y;
 
     int A_row_base = by * BM;
-    int B_row_base = bx * BN;  // B is (N, K), so this is the N dimension
+    int B_row_base = bx * BN;  
 
     int write_idx = 0;
     int read_idx = 0;
 
-    // Vectorized loading indices
-    int t_row = tid / 2;       // 0..127
-    int t_col = (tid % 2) * 8; // 0 or 8
+    int t_row = tid / 2;       
+    int t_col = (tid % 2) * 8; 
 
-    // Load first tile into buffer 0
+    // Load first tile
     {
-        // Load A tile
-        int row = t_row;
-        int col = t_col;
-        int g_r = A_row_base + row;
-        int g_c = col;
-
+        int row = t_row; int col = t_col;
+        int g_r = A_row_base + row; int g_c = col;
         if (g_r < M) {
             float4 v1 = reinterpret_cast<const float4*>(&A[g_r * K + g_c])[0];
             float4 v2 = reinterpret_cast<const float4*>(&A[g_r * K + g_c + 4])[0];
@@ -102,11 +73,7 @@ void matmul_transposed_tiled_kernel(const float* __restrict__ A,
         } else {
             for (int i = 0; i < 8; ++i) As[0][col + i][row] = 0.0f;
         }
-
-        // Load B tile
-        int g_n = B_row_base + row;
-        int g_k = col;
-
+        int g_n = B_row_base + row; int g_k = col;
         if (g_n < N) {
             float4 v1 = reinterpret_cast<const float4*>(&B[g_n * K + g_k])[0];
             float4 v2 = reinterpret_cast<const float4*>(&B[g_n * K + g_k + 4])[0];
@@ -118,34 +85,25 @@ void matmul_transposed_tiled_kernel(const float* __restrict__ A,
             for (int i = 0; i < 8; ++i) Bs[0][col + i][row] = 0.0f;
         }
     }
-
     __syncthreads();
 
-    // Main loop over K dimension
     for (int k = BK; k < K; k += BK) {
         write_idx = 1 - read_idx;
-
-        // Compute using current buffer
         #pragma unroll
         for (int kk = 0; kk < BK; ++kk) {
             #pragma unroll
             for (int r = 0; r < TM; ++r) {
                 #pragma unroll
                 for (int c = 0; c < TN; ++c) {
-                    accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
-                                   Bs[read_idx][kk][threadIdx.x * TN + c];
+                    accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] * Bs[read_idx][kk][threadIdx.x * TN + c];
                 }
             }
         }
-
-        // Load next A tile
+        // Load next tile
         {
-            int row = t_row;
-            int col = t_col;
-            int g_r = A_row_base + row;
-            int g_c = k + col; // Next tile
-
-            if (g_r < M && g_c < K) { // Check K boundary for safety
+            int row = t_row; int col = t_col;
+            int g_r = A_row_base + row; int g_c = k + col;
+            if (g_r < M && g_c < K) {
                 float4 v1 = reinterpret_cast<const float4*>(&A[g_r * K + g_c])[0];
                 float4 v2 = reinterpret_cast<const float4*>(&A[g_r * K + g_c + 4])[0];
                 As[write_idx][col + 0][row] = v1.x; As[write_idx][col + 1][row] = v1.y;
@@ -156,14 +114,9 @@ void matmul_transposed_tiled_kernel(const float* __restrict__ A,
                 for (int i = 0; i < 8; ++i) As[write_idx][col + i][row] = 0.0f;
             }
         }
-
-        // Load next B tile
         {
-            int row = t_row;
-            int col = t_col;
-            int g_n = B_row_base + row;
-            int g_k = k + col; // Next tile
-
+            int row = t_row; int col = t_col;
+            int g_n = B_row_base + row; int g_k = k + col; 
             if (g_n < N && g_k < K) {
                 float4 v1 = reinterpret_cast<const float4*>(&B[g_n * K + g_k])[0];
                 float4 v2 = reinterpret_cast<const float4*>(&B[g_n * K + g_k + 4])[0];
@@ -175,95 +128,198 @@ void matmul_transposed_tiled_kernel(const float* __restrict__ A,
                 for (int i = 0; i < 8; ++i) Bs[write_idx][col + i][row] = 0.0f;
             }
         }
-
         __syncthreads();
         read_idx = write_idx;
     }
-
-    // Process last tile
+    // Final accumulation
     #pragma unroll
     for (int kk = 0; kk < BK; ++kk) {
         #pragma unroll
         for (int r = 0; r < TM; ++r) {
             #pragma unroll
             for (int c = 0; c < TN; ++c) {
-                accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
-                               Bs[read_idx][kk][threadIdx.x * TN + c];
+                accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] * Bs[read_idx][kk][threadIdx.x * TN + c];
             }
         }
     }
-
-    // Write results to global memory
+    // Store
     int g_row_start = by * BM + threadIdx.y * TM;
     int g_col_start = bx * BN + threadIdx.x * TN;
-
     #pragma unroll
     for (int r = 0; r < TM; ++r) {
         #pragma unroll
         for (int c = 0; c < TN; ++c) {
             int g_r = g_row_start + r;
             int g_c = g_col_start + c;
-            if (g_r < M && g_c < N) {
-                C[g_r * N + g_c] = accum[r][c];
+            if (g_r < M && g_c < N) C[g_r * N + g_c] = accum[r][c];
+        }
+    }
+}
+
+// ============================================================================
+// 2. Optimized Tiled Flash Attention Kernel (The "Game Changer")
+// ============================================================================
+
+namespace tensor_ops {
+
+#define FA_BLK_Q 32  // Query Block Size
+#define FA_BLK_K 32  // KV Block Size
+#define FA_DIM 128   // Max Head Dim
+
+// Grid: (SeqLen/BLK_Q, Batch * Heads)
+// Block: 128 threads (4 Warps)
+// Shared Mem: 48KB
+__global__ void fused_attention_tiled_kernel(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ O,
+    float scale,
+    int seq_len,
+    int head_dim,
+    int stride_b // seq_len * head_dim
+) {
+    int tx = threadIdx.x;
+    int bx = blockIdx.x; // Query block index
+    int by = blockIdx.y; // Batch*Head index
+
+    // Shared Memory pointers
+    extern __shared__ float smem[];
+    float* Q_s = smem;                              // [FA_BLK_Q][head_dim]
+    float* K_s = smem + FA_BLK_Q * head_dim;        // [FA_BLK_K][head_dim]
+    float* V_s = K_s + FA_BLK_K * head_dim;         // [FA_BLK_K][head_dim]
+
+    // Global Pointers setup
+    int q_start_idx = bx * FA_BLK_Q;
+    int batch_offset = by * stride_b;
+    Q += batch_offset; K += batch_offset; V += batch_offset; O += batch_offset;
+
+    // Thread Identity
+    // BlockDim = 128 (4 warps).
+    // Mapping: Each warp handles 8 rows of Q (32 rows / 4 warps).
+    // Each thread handles 4 elements of head_dim (128 / 32 threads).
+    int warp_id = tx / 32;
+    int lane_id = tx % 32;
+    int d_start = lane_id * 4; // Start of dimension columns for this thread
+
+    // Registers for Accumulation (8 rows per warp)
+    float acc[8][4]; 
+    float m[8];
+    float l[8];
+
+    // Initialize accumulators
+    #pragma unroll
+    for(int i=0; i<8; ++i) {
+        m[i] = -FLT_MAX;
+        l[i] = 0.0f;
+        #pragma unroll
+        for(int k=0; k<4; ++k) acc[i][k] = 0.0f;
+    }
+
+    // 1. Load Q Tile to Shared Memory
+    // 128 threads load 32x128 floats = 4096 floats.
+    // Each thread loads 32 floats (distrubuted).
+    for (int i = 0; i < 32; ++i) { 
+        int idx = tx + i * 128; // Linear index
+        if (idx < FA_BLK_Q * head_dim) {
+            int r = idx / head_dim;
+            int c = idx % head_dim;
+            if (q_start_idx + r < seq_len)
+                Q_s[idx] = Q[(q_start_idx + r) * head_dim + c];
+            else
+                Q_s[idx] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // 2. Loop over KV Blocks
+    for (int k_start_idx = 0; k_start_idx < seq_len; k_start_idx += FA_BLK_K) {
+        // Load K/V Tiles
+        for (int i = 0; i < 32; ++i) {
+            int idx = tx + i * 128;
+            if (idx < FA_BLK_K * head_dim) {
+                int r = idx / head_dim;
+                int c = idx % head_dim;
+                if (k_start_idx + r < seq_len) {
+                    K_s[idx] = K[(k_start_idx + r) * head_dim + c];
+                    V_s[idx] = V[(k_start_idx + r) * head_dim + c];
+                } else {
+                    K_s[idx] = 0.0f;
+                    V_s[idx] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Process the 8 rows assigned to this warp
+        // Rows local index: warp_id * 8 + i (i=0..7)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int q_row_local = warp_id * 8 + i;
+            int q_row_global = q_start_idx + q_row_local;
+            
+            if (q_row_global >= seq_len) continue;
+
+            // Load Q vector for this row from SMEM to Regs for reuse
+            float q_vec[4];
+            #pragma unroll
+            for(int v=0; v<4; ++v) q_vec[v] = Q_s[q_row_local * head_dim + (d_start + v)];
+
+            // Iterate over K-tile rows (Compute Attention Scores)
+            for (int k = 0; k < FA_BLK_K; ++k) {
+                int k_row_global = k_start_idx + k;
+                if (k_row_global > q_row_global) break; // Causal Mask
+
+                // Dot Product Q[row] . K[k]
+                float score = 0.0f;
+                #pragma unroll
+                for (int v=0; v<4; ++v) {
+                    score += q_vec[v] * K_s[k * head_dim + (d_start + v)];
+                }
+                
+                // Warp Reduce Sum (Sum across dimension columns)
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset /= 2)
+                    score += __shfl_xor_sync(0xffffffff, score, offset);
+                
+                score *= scale;
+
+                // Online Softmax Logic
+                float m_prev = m[i];
+                m[i] = fmaxf(m[i], score);
+                float exp_score = expf(score - m[i]);
+                float exp_prev = expf(m_prev - m[i]);
+                
+                l[i] = l[i] * exp_prev + exp_score;
+
+                // Update Output Accumulator: O = O * exp_prev + P * V
+                // Thread handles d_start..d_start+3
+                #pragma unroll
+                for (int v=0; v<4; ++v) {
+                    acc[i][v] = acc[i][v] * exp_prev + exp_score * V_s[k * head_dim + (d_start + v)];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // 3. Write Result to Global Memory
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int q_row_local = warp_id * 8 + i;
+        int q_row_global = q_start_idx + q_row_local;
+        if (q_row_global < seq_len) {
+            float inv_l = 1.0f / (l[i] + 1e-6f);
+            #pragma unroll
+            for (int v=0; v<4; ++v) {
+                if (d_start + v < head_dim)
+                    O[q_row_global * head_dim + (d_start + v)] = acc[i][v] * inv_l;
             }
         }
     }
 }
 
-// ============================================================================
-// 2. Tiled Matrix Multiplication (Attention)
-// ============================================================================
-
-// Standard Tiling with Coalesced Loading + Unrolling
-// Grid: (CEIL(N/32), CEIL(M/32)), Block: (32, 32)
-__global__ void matmul_tiled_kernel(const float* __restrict__ A, 
-                                    const float* __restrict__ B, 
-                                    float* __restrict__ C, 
-                                    int M, int K, int N) {
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
-    int row = blockIdx.y * TILE_SIZE + ty;
-    int col = blockIdx.x * TILE_SIZE + tx;
-
-    float acc = 0.0f;
-
-    __shared__ float As[TILE_SIZE][TILE_SIZE];
-    __shared__ float Bs[TILE_SIZE][TILE_SIZE];
-
-    int num_tiles = (K + TILE_SIZE - 1) / TILE_SIZE;
-
-    for (int t = 0; t < num_tiles; ++t) {
-        int tile_k = t * TILE_SIZE;
-
-        // Load A (Coalesced)
-        if (row < M && (tile_k + tx) < K) {
-            As[ty][tx] = A[row * K + tile_k + tx];
-        } else {
-            As[ty][tx] = 0.0f;
-        }
-
-        // Load B (Coalesced)
-        if ((tile_k + ty) < K && col < N) {
-            Bs[ty][tx] = B[(tile_k + ty) * N + col];
-        } else {
-            Bs[ty][tx] = 0.0f;
-        }
-
-        __syncthreads();
-
-        // Compute (Unrolled for ILP)
-        #pragma unroll
-        for (int k = 0; k < TILE_SIZE; ++k) {
-            acc += As[ty][k] * Bs[k][tx];
-        }
-
-        __syncthreads();
-    }
-
-    if (row < M && col < N) {
-        C[row * N + col] = acc;
-    }
-}
+} // namespace tensor_ops
 
 // ============================================================================
 // 3. Vectorized Element-wise Kernels
@@ -307,107 +363,78 @@ __global__ void sigmoid_kernel(const float* x, float* y, size_t n) {
     if (idx < n) y[idx] = 1.0f / (1.0f + expf(-x[idx]));
 }
 
-// 4. Optimized RMS Norm (Vectorized Load + ILP)
+// 4. Optimized RMS Norm
 __global__ void rms_norm_kernel(const float* x, const float* weight, float eps, float* y, int hidden_size) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
     extern __shared__ float sdata[];
-
-    // ILP: Use local accumulator
     float sum_sq = 0.0f;
-    
     int vec_loop = hidden_size / 4;
     int stride = blockDim.x;
-    
     const float4* x_vec = reinterpret_cast<const float4*>(x + row * hidden_size);
-    
     for (int i = tid; i < vec_loop; i += stride) {
         float4 v = x_vec[i];
         sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
-    
     for (int i = vec_loop * 4 + tid; i < hidden_size; i += stride) {
         float val = x[row * hidden_size + i];
         sum_sq += val * val;
     }
-
     sdata[tid] = sum_sq;
     __syncthreads();
-
-    // Reduction
     for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (tid < s) sdata[tid] += sdata[tid + s];
         __syncthreads();
     }
-
     float rms = rsqrtf(sdata[0] / hidden_size + eps);
-
-    // Write back (Vectorized)
     const float4* w_vec = reinterpret_cast<const float4*>(weight);
     float4* y_vec = reinterpret_cast<float4*>(y + row * hidden_size);
-
     for (int i = tid; i < vec_loop; i += stride) {
-        float4 vx = x_vec[i];
-        float4 vw = w_vec[i];
+        float4 vx = x_vec[i]; float4 vw = w_vec[i];
         float4 vy;
-        vy.x = vx.x * rms * vw.x;
-        vy.y = vx.y * rms * vw.y;
-        vy.z = vx.z * rms * vw.z;
-        vy.w = vx.w * rms * vw.w;
+        vy.x = vx.x * rms * vw.x; vy.y = vx.y * rms * vw.y;
+        vy.z = vx.z * rms * vw.z; vy.w = vx.w * rms * vw.w;
         y_vec[i] = vy;
     }
-    
     for (int i = vec_loop * 4 + tid; i < hidden_size; i += stride) {
         y[row * hidden_size + i] = (x[row * hidden_size + i] * rms) * weight[i];
     }
 }
 
-// 5. Standard Softmax (Kept Robust)
+// 5. Standard Softmax (Generic Fallback)
 __global__ void softmax_kernel(const float* x, float* y, int hidden_size) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
     extern __shared__ float sdata[];
-
     float local_max = -FLT_MAX;
-    for (int i = tid; i < hidden_size; i += blockDim.x) {
-        local_max = fmaxf(local_max, x[row * hidden_size + i]);
-    }
+    for (int i = tid; i < hidden_size; i += blockDim.x) local_max = fmaxf(local_max, x[row * hidden_size + i]);
     sdata[tid] = local_max;
     __syncthreads();
-
     for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (tid < s) sdata[tid] = fmaxf(sdata[tid], sdata[tid + s]);
         __syncthreads();
     }
     float max_val = sdata[0];
     __syncthreads();
-
     float local_sum = 0.0f;
     for (int i = tid; i < hidden_size; i += blockDim.x) {
         float val = expf(x[row * hidden_size + i] - max_val);
-        y[row * hidden_size + i] = val; 
-        local_sum += val;
+        y[row * hidden_size + i] = val; local_sum += val;
     }
     sdata[tid] = local_sum;
     __syncthreads();
-
     for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (tid < s) sdata[tid] += sdata[tid + s];
         __syncthreads();
     }
-    float sum_val = sdata[0];
-    
-    float inv_sum = 1.0f / sum_val;
-    for (int i = tid; i < hidden_size; i += blockDim.x) {
-        y[row * hidden_size + i] *= inv_sum;
-    }
+    float inv_sum = 1.0f / sdata[0];
+    for (int i = tid; i < hidden_size; i += blockDim.x) y[row * hidden_size + i] *= inv_sum;
 }
 
 // 6. RoPE Kernels
 __global__ void compute_rope_kernel(int head_dim, size_t max_seq_len, float theta, float* cos, float* sin) {
     int pos = blockIdx.x * blockDim.x + threadIdx.x;
     if (pos >= max_seq_len) return;
-
     for (int i = 0; i < head_dim / 2; i++) {
         float angle = pos / powf(theta, (float)(2 * i) / head_dim);
         float c = cosf(angle), s = sinf(angle);
@@ -448,10 +475,9 @@ __global__ void repeat_kv_kernel(const float* x, float* y,
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     size_t total = (size_t)batch * num_kv_heads * n_rep * seq_len * head_dim;
     if (idx >= total) return;
-    
     int d = idx % head_dim;
     size_t rem = idx / head_dim;
-    int s = rem % seq_len, r = (rem / seq_len) % n_rep;
+    int s = rem % seq_len; 
     int h = (rem / seq_len / n_rep) % num_kv_heads, b = rem / seq_len / n_rep / num_kv_heads;
     y[idx] = x[((b * num_kv_heads + h) * seq_len + s) * head_dim + d];
 }
@@ -460,7 +486,6 @@ __global__ void causal_conv1d_kernel(const float* x, const float* weight, const 
                                      int batch, int channels, int seq_len, int kernel_size) {
     int s = blockIdx.x * blockDim.x + threadIdx.x, c = blockIdx.y, b = blockIdx.z;
     if (s >= seq_len) return;
-    
     float sum = bias ? bias[c] : 0.0f;
     for (int k = 0; k < kernel_size; k++) {
         int pos = s - (kernel_size - 1) + k;
@@ -475,6 +500,32 @@ __global__ void causal_conv1d_kernel(const float* x, const float* weight, const 
 
 namespace tensor_ops {
 
+// Standard Matmul using Tiled Kernel (For generic small matrices)
+__global__ void matmul_tiled_kernel(const float* __restrict__ A, 
+                                    const float* __restrict__ B, 
+                                    float* __restrict__ C, 
+                                    int M, int K, int N) {
+    int tx = threadIdx.x; int ty = threadIdx.y;
+    int row = blockIdx.y * TILE_SIZE + ty;
+    int col = blockIdx.x * TILE_SIZE + tx;
+    float acc = 0.0f;
+    __shared__ float As[TILE_SIZE][TILE_SIZE];
+    __shared__ float Bs[TILE_SIZE][TILE_SIZE];
+    int num_tiles = (K + TILE_SIZE - 1) / TILE_SIZE;
+    for (int t = 0; t < num_tiles; ++t) {
+        int tile_k = t * TILE_SIZE;
+        if (row < M && (tile_k + tx) < K) As[ty][tx] = A[row * K + tile_k + tx];
+        else As[ty][tx] = 0.0f;
+        if ((tile_k + ty) < K && col < N) Bs[ty][tx] = B[(tile_k + ty) * N + col];
+        else Bs[ty][tx] = 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < TILE_SIZE; ++k) acc += As[ty][k] * Bs[k][tx];
+        __syncthreads();
+    }
+    if (row < M && col < N) C[row * N + col] = acc;
+}
+
 void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
     int M = a.size(0), K = a.size(1), N = b.size(1);
     dim3 block(TILE_SIZE, TILE_SIZE), grid(CEIL_DIV(N, TILE_SIZE), CEIL_DIV(M, TILE_SIZE));
@@ -486,6 +537,29 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t
     int M = a.size(0), K = a.size(1), N = b.size(0);
     dim3 block(16, 16), grid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
     matmul_transposed_tiled_kernel<<<grid, block, 0, stream>>>(a.data(), b.data(), c.data(), M, K, N);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+// [UPDATED] Fused Flash Attention Launcher with Tiling
+void fused_attention(const Tensor& q, const Tensor& k, const Tensor& v, 
+                     Tensor& output, float scale, cudaStream_t stream) 
+{
+    int batch = q.size(0);
+    int heads = q.size(1);
+    int seq_len = q.size(2);
+    int head_dim = q.size(3);
+
+    // Grid: (Q_Blocks, Batch*Heads)
+    dim3 grid(CEIL_DIV(seq_len, FA_BLK_Q), batch * heads);
+    dim3 block(128); // 4 Warps
+
+    // Shared Mem Size: 3 arrays * 32 * 128 * 4 bytes = 48 KB
+    size_t smem_size = 3 * FA_BLK_Q * FA_DIM * sizeof(float);
+
+    fused_attention_tiled_kernel<<<grid, block, smem_size, stream>>>(
+        q.data(), k.data(), v.data(), output.data(),
+        scale, seq_len, head_dim, seq_len * head_dim
+    );
     CHECK_CUDA(cudaGetLastError());
 }
 
