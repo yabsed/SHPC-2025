@@ -20,6 +20,17 @@ public:
 
     // Batched forward pass: input_ids is a device pointer to (batch * seq_len) int32 token ids.
     void forward_batch(const int* input_ids_device, size_t batch, size_t seq_len, Tensor& logits, cudaStream_t stream = 0);
+
+    // Pipeline-microbatched forward pass (for pp_size_ > 1): internally splits batch into micro-batches
+    // and pipelines activations across pipeline stages.
+    // - All ranks must call this collectively with the same (batch, seq_len, micro_batch).
+    // - Only stage 0 (pp_rank_==0) returns logits (shape: [batch, VOCAB_SIZE]); other stages return empty Tensor.
+    void forward_batch_pipelined(const int* input_ids_device,
+                                size_t batch,
+                                size_t seq_len,
+                                size_t micro_batch,
+                                Tensor& logits,
+                                cudaStream_t stream = 0);
     
 private:
     std::unique_ptr<ModelLoader> loader_;

@@ -369,31 +369,28 @@ int main(int argc, char* argv[]) {
         std::vector<Tensor> stream_logits(n_streams);
 
         if (use_pipeline_parallel) {
-            for (int i = 0; i < local_num_samples; i += micro_batch_size) {
-                const int stream_idx = 0;
-                int current_batch = std::min(micro_batch_size, local_num_samples - i);
-                size_t current_offset = (size_t)i * (size_t)seq_length;
-                size_t current_size = (size_t)current_batch * (size_t)seq_length;
+            const int stream_idx = 0;
+            // Single H2D copy for the whole local batch.
+            CHECK_CUDA(cudaMemcpyAsync(d_input_ids,
+                                      inputs_ptr + (size_t)sample_begin * (size_t)seq_length,
+                                      total_ids_count * sizeof(int),
+                                      cudaMemcpyHostToDevice,
+                                      streams[stream_idx]));
 
-                CHECK_CUDA(cudaMemcpyAsync(d_input_ids + current_offset,
-                                          inputs_ptr + (size_t)sample_begin * (size_t)seq_length + current_offset,
-                                          current_size * sizeof(int),
-                                          cudaMemcpyHostToDevice,
+            // True pipeline microbatching across ranks is implemented inside the model.
+            model.forward_batch_pipelined(d_input_ids,
+                                          (size_t)local_num_samples,
+                                          (size_t)seq_length,
+                                          (size_t)micro_batch_size,
+                                          stream_logits[stream_idx],
+                                          streams[stream_idx]);
+
+            if (node_rank == 0) {
+                CHECK_CUDA(cudaMemcpyAsync(local_outputs_host,
+                                          stream_logits[stream_idx].data(),
+                                          (size_t)local_num_samples * (size_t)VOCAB_SIZE * sizeof(float),
+                                          cudaMemcpyDeviceToHost,
                                           streams[stream_idx]));
-
-                model.forward_batch(d_input_ids + current_offset,
-                                   (size_t)current_batch,
-                                   (size_t)seq_length,
-                                   stream_logits[stream_idx],
-                                   streams[stream_idx]);
-
-                if (node_rank == 0) {
-                    CHECK_CUDA(cudaMemcpyAsync(local_outputs_host + (size_t)i * VOCAB_SIZE,
-                                              stream_logits[stream_idx].data(),
-                                              (size_t)current_batch * (size_t)VOCAB_SIZE * sizeof(float),
-                                              cudaMemcpyDeviceToHost,
-                                              streams[stream_idx]));
-                }
             }
         } else {
             // [OpenMP] Multi-threaded Pipeline Loop

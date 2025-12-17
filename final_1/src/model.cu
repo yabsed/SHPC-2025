@@ -1301,3 +1301,234 @@ void LFM2Model::forward_batch(const int* input_ids_device, size_t batch, size_t 
     MPI_Send(h_stage_logits, logits_count, MPI_FLOAT, 0, TAG_LOGITS, g_pp_comm);
     logits = Tensor();
 }
+
+void LFM2Model::forward_batch_pipelined(const int* input_ids_device,
+                                       size_t batch,
+                                       size_t seq_len,
+                                       size_t micro_batch,
+                                       Tensor& logits,
+                                       cudaStream_t stream) {
+    if (batch == 0 || seq_len == 0) {
+        logits = Tensor();
+        return;
+    }
+
+    // Fallback to the existing implementation when pipeline-parallel is not enabled.
+    if (pp_size_ == 1) {
+        forward_batch(input_ids_device, batch, seq_len, logits, stream);
+        return;
+    }
+
+    if (micro_batch == 0) micro_batch = batch;
+    micro_batch = std::min(micro_batch, batch);
+
+    constexpr int TAG_ACT = 100;
+    constexpr int TAG_LOGITS = 200;
+
+    const size_t num_micro = (batch + micro_batch - 1) / micro_batch;
+    std::vector<int> mb_bsz(num_micro);
+    std::vector<int> act_count(num_micro);
+    std::vector<int> logits_count(num_micro);
+    for (size_t mb = 0; mb < num_micro; ++mb) {
+        const size_t b0 = mb * micro_batch;
+        const int cur_b = (int)std::min(micro_batch, batch - b0);
+        mb_bsz[mb] = cur_b;
+        act_count[mb] = (int)((size_t)cur_b * seq_len * HIDDEN_SIZE);
+        logits_count[mb] = (int)((size_t)cur_b * VOCAB_SIZE);
+    }
+
+    const bool is_first_stage = (pp_rank_ == 0);
+    const bool is_last_stage = (pp_rank_ == pp_size_ - 1);
+
+    // Precompute RoPE caches once per call.
+    Tensor cos({seq_len, HEAD_DIM});
+    Tensor sin({seq_len, HEAD_DIM});
+    rotary_emb_->forward(seq_len, cos, sin, stream);
+    Tensor* attention_mask = nullptr;
+
+    // Bounded in-flight pipeline: keep only a small number of outstanding MPI ops.
+    constexpr int DEPTH = 2;
+
+    // Pinned host staging buffers (per-slot). We keep separate buffers for input activations,
+    // output activations, and logits to avoid reuse hazards.
+    auto alloc_pinned_slots = [](std::vector<float*>& bufs, size_t count_elems) {
+        for (float*& p : bufs) {
+            if (p) CHECK_CUDA(cudaFreeHost(p));
+            CHECK_CUDA(cudaMallocHost(&p, count_elems * sizeof(float)));
+        }
+    };
+
+    const size_t max_act = (size_t)micro_batch * seq_len * HIDDEN_SIZE;
+    const size_t max_logits = (size_t)micro_batch * VOCAB_SIZE;
+
+    std::vector<float*> h_act_in(DEPTH, nullptr);
+    std::vector<float*> h_act_out(DEPTH, nullptr);
+    std::vector<float*> h_logits_in(DEPTH, nullptr);
+    std::vector<float*> h_logits_out(DEPTH, nullptr);
+
+    if (!is_first_stage) alloc_pinned_slots(h_act_in, max_act);
+    if (!is_last_stage) alloc_pinned_slots(h_act_out, max_act);
+    if (is_first_stage) alloc_pinned_slots(h_logits_in, max_logits);
+    if (is_last_stage) alloc_pinned_slots(h_logits_out, max_logits);
+
+    std::vector<MPI_Request> req_recv_act(DEPTH, MPI_REQUEST_NULL);
+    std::vector<MPI_Request> req_send_act(DEPTH, MPI_REQUEST_NULL);
+    std::vector<MPI_Request> req_recv_logits(DEPTH, MPI_REQUEST_NULL);
+    std::vector<MPI_Request> req_send_logits(DEPTH, MPI_REQUEST_NULL);
+
+    auto wait_req = [](MPI_Request& r) {
+        if (r != MPI_REQUEST_NULL) {
+            MPI_Wait(&r, MPI_STATUS_IGNORE);
+            r = MPI_REQUEST_NULL;
+        }
+    };
+
+    // Stage 0 allocates the full output logits tensor and receives logits microbatches into it.
+    if (is_first_stage) {
+        logits = Tensor({batch, VOCAB_SIZE});
+        for (size_t mb = 0; mb < std::min(num_micro, (size_t)DEPTH); ++mb) {
+            const int slot = (int)(mb % DEPTH);
+            MPI_Irecv(h_logits_in[slot], logits_count[mb], MPI_FLOAT, pp_size_ - 1, TAG_LOGITS, g_pp_comm, &req_recv_logits[slot]);
+        }
+    } else {
+        logits = Tensor();
+    }
+
+    // Non-first stages pre-post activation receives.
+    if (!is_first_stage) {
+        for (size_t mb = 0; mb < std::min(num_micro, (size_t)DEPTH); ++mb) {
+            const int slot = (int)(mb % DEPTH);
+            MPI_Irecv(h_act_in[slot], act_count[mb], MPI_FLOAT, pp_rank_ - 1, TAG_ACT, g_pp_comm, &req_recv_act[slot]);
+        }
+    }
+
+    for (size_t mb = 0; mb < num_micro; ++mb) {
+        const int slot = (int)(mb % DEPTH);
+        const int cur_b = mb_bsz[mb];
+        const size_t b0 = mb * micro_batch;
+
+        // If we're about to reuse a slot for receives, make sure the previous recv is done and committed.
+        if (is_first_stage && mb >= (size_t)DEPTH) {
+            // Consume logits recv for the microbatch DEPTH steps behind (same slot).
+            const size_t done_mb = mb - DEPTH;
+            wait_req(req_recv_logits[slot]);
+            const size_t out_off = done_mb * micro_batch;
+            CHECK_CUDA(cudaMemcpyAsync(logits.data() + out_off * VOCAB_SIZE,
+                                       h_logits_in[slot],
+                                       (size_t)logits_count[done_mb] * sizeof(float),
+                                       cudaMemcpyHostToDevice,
+                                       stream));
+
+            // IMPORTANT: do not reuse h_logits_in[slot] for the next MPI_Irecv until the H2D copy
+            // has consumed the host buffer.
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            // Post next logits receive into this slot if exists.
+            const size_t next_mb = mb;
+            if (next_mb < num_micro) {
+                MPI_Irecv(h_logits_in[slot], logits_count[next_mb], MPI_FLOAT, pp_size_ - 1, TAG_LOGITS, g_pp_comm, &req_recv_logits[slot]);
+            }
+        }
+
+        // Input activations: either embeddings (stage0) or recv from prev stage.
+        Tensor hidden_states({(size_t)cur_b, seq_len, HIDDEN_SIZE});
+        if (is_first_stage) {
+            const int total_tokens = (int)((size_t)cur_b * seq_len);
+            const int hidden = (int)HIDDEN_SIZE;
+            const size_t id_off = b0 * seq_len;
+            embedding_lookup_kernel<<<total_tokens, 256, 0, stream>>>(
+                embed_tokens_.data(), input_ids_device + id_off, hidden_states.data(), total_tokens, hidden);
+            CHECK_CUDA(cudaGetLastError());
+        } else {
+            // Wait for the activation recv of this microbatch.
+            wait_req(req_recv_act[slot]);
+            CHECK_CUDA(cudaMemcpyAsync(hidden_states.data(),
+                                       h_act_in[slot],
+                                       (size_t)act_count[mb] * sizeof(float),
+                                       cudaMemcpyHostToDevice,
+                                       stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            // Post the next activation recv into this slot.
+            const size_t next_mb = mb + DEPTH;
+            if (next_mb < num_micro) {
+                MPI_Irecv(h_act_in[slot], act_count[next_mb], MPI_FLOAT, pp_rank_ - 1, TAG_ACT, g_pp_comm, &req_recv_act[slot]);
+            }
+        }
+
+        // Run local layers for this stage.
+        for (size_t i = 0; i < layers_.size(); i++) {
+            Tensor out({(size_t)cur_b, seq_len, HIDDEN_SIZE});
+            layers_[i]->forward(hidden_states, cos, sin, attention_mask, out, stream);
+            hidden_states = std::move(out);
+        }
+
+        if (!is_last_stage) {
+            // Ensure we don't overwrite an in-flight send buffer.
+            wait_req(req_send_act[slot]);
+            CHECK_CUDA(cudaMemcpyAsync(h_act_out[slot],
+                                       hidden_states.data(),
+                                       (size_t)act_count[mb] * sizeof(float),
+                                       cudaMemcpyDeviceToHost,
+                                       stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            MPI_Isend(h_act_out[slot], act_count[mb], MPI_FLOAT, pp_rank_ + 1, TAG_ACT, g_pp_comm, &req_send_act[slot]);
+        } else {
+            // Last stage produces logits for this microbatch and sends them to stage 0.
+            Tensor normed_output({(size_t)cur_b, seq_len, HIDDEN_SIZE});
+            norm_->forward(hidden_states, normed_output, stream);
+
+            Tensor last_hidden_flat({(size_t)cur_b, HIDDEN_SIZE});
+            gather_last_token_kernel<<<cur_b, 256, 0, stream>>>(
+                normed_output.data(), last_hidden_flat.data(), cur_b, (int)seq_len, (int)HIDDEN_SIZE);
+            CHECK_CUDA(cudaGetLastError());
+
+            Tensor local_logits({(size_t)cur_b, VOCAB_SIZE});
+            tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, local_logits, stream);
+
+            wait_req(req_send_logits[slot]);
+            CHECK_CUDA(cudaMemcpyAsync(h_logits_out[slot],
+                                       local_logits.data(),
+                                       (size_t)logits_count[mb] * sizeof(float),
+                                       cudaMemcpyDeviceToHost,
+                                       stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            MPI_Isend(h_logits_out[slot], logits_count[mb], MPI_FLOAT, 0, TAG_LOGITS, g_pp_comm, &req_send_logits[slot]);
+        }
+    }
+
+    // Drain outstanding receives/sends.
+    if (is_first_stage) {
+        const size_t start_mb = (num_micro >= (size_t)DEPTH) ? (num_micro - DEPTH) : 0;
+        for (size_t mb = start_mb; mb < num_micro; ++mb) {
+            const int slot = (int)(mb % DEPTH);
+            wait_req(req_recv_logits[slot]);
+            const size_t out_off = mb * micro_batch;
+            CHECK_CUDA(cudaMemcpyAsync(logits.data() + out_off * VOCAB_SIZE,
+                                       h_logits_in[slot],
+                                       (size_t)logits_count[mb] * sizeof(float),
+                                       cudaMemcpyHostToDevice,
+                                       stream));
+        }
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+    }
+
+    for (int s = 0; s < DEPTH; ++s) {
+        wait_req(req_send_act[s]);
+        wait_req(req_send_logits[s]);
+        wait_req(req_recv_act[s]);
+        wait_req(req_recv_logits[s]);
+    }
+
+    // Cleanup pinned buffers.
+    auto free_slots = [](std::vector<float*>& bufs) {
+        for (float*& p : bufs) {
+            if (p) CHECK_CUDA(cudaFreeHost(p));
+            p = nullptr;
+        }
+    };
+    free_slots(h_act_in);
+    free_slots(h_act_out);
+    free_slots(h_logits_in);
+    free_slots(h_logits_out);
+}
