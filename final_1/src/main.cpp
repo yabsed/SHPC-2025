@@ -13,7 +13,6 @@
 #include <cstdlib>
 #include <unistd.h>
 
-extern MPI_Comm g_tp_comm;
 extern MPI_Comm g_pp_comm;
 
 static int num_samples = 1;
@@ -21,7 +20,6 @@ static int micro_batch_size = 0; // 0 means auto (equal to num_samples)
 static bool run_validation = false;
 static bool run_warmup = false;
 
-MPI_Comm g_tp_comm = MPI_COMM_WORLD;
 MPI_Comm g_pp_comm = MPI_COMM_WORLD;
 
 double get_time() {
@@ -148,7 +146,7 @@ int main(int argc, char* argv[]) {
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
 
-    // Build per-node communicator (used as tensor-parallel communicator)
+    // Build per-node communicator (used as pipeline-parallel communicator)
     MPI_Comm node_comm = MPI_COMM_NULL;
     MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, mpi_rank, MPI_INFO_NULL, &node_comm);
     int node_rank = 0, node_size = 1;
@@ -175,10 +173,6 @@ int main(int argc, char* argv[]) {
 
     // Pipeline parallelism runs across ranks on the same node.
     g_pp_comm = node_comm;
-
-    // Disable tensor-parallel slicing/allreduce: each pipeline stage is a single rank.
-    // This keeps existing TP code paths safe (world_size==1 => no-op allreduce, no slicing).
-    g_tp_comm = MPI_COMM_SELF;
     
     // [GPU Setup] Assign GPU by *node-local rank* (not global rank)
     int local_rank = get_local_rank();
@@ -205,10 +199,7 @@ int main(int argc, char* argv[]) {
 
     parse_args(argc, argv);
 
-    // Select parallelism mode.
-    // - Validation (-v): keep original tensor-parallel math (matches reference).
-    // - Normal run: use pipeline-parallel (layer-parallel) without TP collectives.
-    g_tp_comm = run_validation ? node_comm : MPI_COMM_SELF;
+    // Always pipeline-parallel (layer-parallel). Validation only changes correctness checks.
     
     // Configuration
     std::string model_file = "/mnt/ramdisk/model.bin";
@@ -631,8 +622,8 @@ int main(int argc, char* argv[]) {
     if (leaders_comm != MPI_COMM_NULL) {
         MPI_Comm_free(&leaders_comm);
     }
-    // NOTE: node_comm is intentionally not freed here because g_tp_comm points to it
-    // and other objects may still reference g_tp_comm before MPI_Finalize.
+    // NOTE: node_comm is intentionally not freed here because g_pp_comm points to it
+    // and other objects may still reference g_pp_comm before MPI_Finalize.
     MPI_Finalize();
     return 0;
 }

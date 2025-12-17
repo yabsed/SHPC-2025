@@ -14,7 +14,6 @@
 #include <cmath>
 #include <vector>
 
-extern MPI_Comm g_tp_comm;
 extern MPI_Comm g_pp_comm;
 
 // Global model loader (definition)
@@ -587,96 +586,17 @@ void launch_short_conv_split_gate(const Tensor& BCx, Tensor& B, Tensor& C, Tenso
 }
 
 // ============================================================================
-// Helper Functions for Tensor Parallelism
-// ============================================================================
-
-enum class SliceType {
-    NONE,
-    ROW,
-    COLUMN
-};
-
-Tensor load_and_slice_tensor(const std::string& name, SliceType slice_type, int rank, int world_size) {
-    Tensor full_tensor = Tensor::load_from_file(name);
-    
-    if (slice_type == SliceType::NONE || world_size == 1) {
-        return full_tensor;
-    }
-    
-    std::vector<size_t> shape = full_tensor.shape();
-    size_t dim_to_split = (slice_type == SliceType::ROW) ? 0 : 1;
-    
-    if (shape[dim_to_split] % world_size != 0) {
-        std::cerr << "Error: Dimension " << dim_to_split << " size " << shape[dim_to_split] 
-                  << " not divisible by world size " << world_size << " for tensor " << name << std::endl;
-        MPI_Abort(MPI_COMM_WORLD, 1);
-    }
-    
-    size_t split_size = shape[dim_to_split] / world_size;
-    std::vector<size_t> new_shape = shape;
-    new_shape[dim_to_split] = split_size;
-    
-    Tensor sliced_tensor(new_shape);
-    
-    if (dim_to_split == 0) {
-        size_t row_size = shape[1]; 
-        size_t offset = rank * split_size * row_size;
-        size_t count = split_size * row_size;
-        CHECK_CUDA(cudaMemcpy(sliced_tensor.data(), full_tensor.data() + offset, count * sizeof(float), cudaMemcpyDeviceToDevice));
-    } else {
-        size_t height = shape[0];
-        size_t width_bytes = split_size * sizeof(float);
-        size_t src_pitch = shape[1] * sizeof(float);
-        size_t dst_pitch = split_size * sizeof(float);
-        size_t src_offset_bytes = rank * split_size * sizeof(float);
-        CHECK_CUDA(cudaMemcpy2D(sliced_tensor.data(), dst_pitch, (char*)full_tensor.data() + src_offset_bytes, src_pitch, width_bytes, height, cudaMemcpyDeviceToDevice));
-    }
-    return sliced_tensor;
-}
-
-// ----------------------------------------------------------------------------
-// [REPLACED] tensor_allreduce_sum with Direct P2P Access
-// ----------------------------------------------------------------------------
-// [src/model.cu]
-
-// 기존의 복잡한 D2H, H2D 복사 로직을 모두 지우고 아래로 교체
-void tensor_allreduce_sum(Tensor& t, int rank, int world_size, cudaStream_t stream = 0) {
-    if (world_size == 1) return;
-
-    const size_t count = t.size();
-    if (count == 0) return;
-
-    // 1. GPU 연산이 끝날 때까지 대기 (MPI는 CPU 블로킹 함수이므로 데이터 준비 필수)
-    //    이 동기화 비용은 기존의 메모리 복사 비용보다 훨씬 저렴합니다.
-    CHECK_CUDA(cudaStreamSynchronize(stream));
-
-    // 2. GPU 메모리 포인터(t.data())를 MPI에 직접 전달 (CUDA-Aware MPI 기능 활용)
-    //    중간에 CPU 버퍼(h_buf)를 거치지 않습니다.
-    MPI_Allreduce(MPI_IN_PLACE, t.data(), count, MPI_FLOAT, MPI_SUM, g_tp_comm);
-    
-    // 3. (선택사항) 필요하다면 다시 스트림에 대한 동기화가 필요할 수 있으나, 
-    //    MPI_Allreduce가 Blocking이므로 여기서는 데이터가 이미 완료된 상태입니다.
-}
-
-// ============================================================================
 // Class Implementations
 // ============================================================================
 
 // MLP Implementation
 MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file) {
-    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
-    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
-    
-    w1_ = load_and_slice_tensor(w1_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
-    w3_ = load_and_slice_tensor(w3_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
-    w2_ = load_and_slice_tensor(w2_file, SliceType::COLUMN, mpi_rank_, mpi_world_size_);
+    w1_ = Tensor::load_from_file(w1_file);
+    w3_ = Tensor::load_from_file(w3_file);
+    w2_ = Tensor::load_from_file(w2_file);
 }
 
-void MLP::forward(const Tensor& x, Tensor& y) {
-    forward(x, y, 0, true);
-}
-
-void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce) {
+void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     size_t num_tokens;
     size_t hidden_size;
     
@@ -731,11 +651,6 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allre
     // 2. Row Parallel Part (W2)
     Tensor y_flat({num_tokens, hidden_size}, tls_y_storage.data(), false);
     tensor_ops::matmul_transposed(hidden, w2_, y_flat, stream);
-    
-    // 3. All Reduce
-    if (do_allreduce) {
-        tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_, stream);
-    }
     
     if (y.size() == 0) {
         y = Tensor(x.shape());
@@ -832,9 +747,6 @@ static MoeThreadWorkspace& get_moe_workspace() {
 }
 
 SparseMoeBlock::SparseMoeBlock(int layer_idx) {
-    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
-    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
-
     std::stringstream ss;
     ss << "layers." << layer_idx << ".feed_forward.gate.weight";
     gate_ = Tensor::load_from_file(ss.str());
@@ -999,8 +911,7 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
         Tensor expert_in_view({(size_t)count, hidden_size}, ws.d_sorted_input + offset * hidden_size, false);
         Tensor expert_out_view({(size_t)count, hidden_size}, ws.d_sorted_output + offset * hidden_size, false);
 
-        // Keep do_allreduce=false here; the block performs the all-reduce once at the end.
-        experts_[e].forward(expert_in_view, expert_out_view, stream, false);
+        experts_[e].forward(expert_in_view, expert_out_view, stream);
     }
     
     // 9. Scatter
@@ -1012,30 +923,10 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
                                                               ws.d_map_indices, ws.d_weights,
                                                               total_assignments, hidden_size);
 
-    Tensor y_flat = y.view({num_tokens, hidden_size});
-    tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_, stream);
 }
 
 // Attention Implementation
 Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
-    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
-    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
-
-    int kv_world_size = mpi_world_size_;
-    int kv_rank = mpi_rank_;
-    if (mpi_world_size_ > (int)NUM_KEY_VALUE_HEADS) {
-        if (mpi_world_size_ % (int)NUM_KEY_VALUE_HEADS != 0) {
-            if (mpi_rank_ == 0) {
-                fprintf(stderr, "Error: tp_size=%d must be divisible by NUM_KEY_VALUE_HEADS=%zu\n",
-                        mpi_world_size_, NUM_KEY_VALUE_HEADS);
-            }
-            MPI_Abort(MPI_COMM_WORLD, 1);
-        }
-        const int kv_rep = mpi_world_size_ / (int)NUM_KEY_VALUE_HEADS;
-        kv_world_size = (int)NUM_KEY_VALUE_HEADS;
-        kv_rank = mpi_rank_ / kv_rep;
-    }
-
     std::stringstream ss_q, ss_k, ss_v, ss_o, ss_q_ln, ss_k_ln;
     ss_q << "layers." << layer_idx << ".self_attn.q_proj.weight";
     ss_k << "layers." << layer_idx << ".self_attn.k_proj.weight";
@@ -1044,10 +935,10 @@ Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
     ss_q_ln << "layers." << layer_idx << ".self_attn.q_layernorm.weight";
     ss_k_ln << "layers." << layer_idx << ".self_attn.k_layernorm.weight";
     
-    q_proj_ = load_and_slice_tensor(ss_q.str(), SliceType::ROW, mpi_rank_, mpi_world_size_);
-    k_proj_ = load_and_slice_tensor(ss_k.str(), SliceType::ROW, kv_rank, kv_world_size);
-    v_proj_ = load_and_slice_tensor(ss_v.str(), SliceType::ROW, kv_rank, kv_world_size);
-    o_proj_ = load_and_slice_tensor(ss_o.str(), SliceType::COLUMN, mpi_rank_, mpi_world_size_);
+    q_proj_ = Tensor::load_from_file(ss_q.str());
+    k_proj_ = Tensor::load_from_file(ss_k.str());
+    v_proj_ = Tensor::load_from_file(ss_v.str());
+    o_proj_ = Tensor::load_from_file(ss_o.str());
     
     q_layernorm_ = std::make_unique<RMSNorm>(ss_q_ln.str());
     k_layernorm_ = std::make_unique<RMSNorm>(ss_k_ln.str());
@@ -1116,8 +1007,6 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     Tensor output_flat({batch * seq_len, hidden_size});
     tensor_ops::matmul_transposed(attn_flat, o_proj_, output_flat, stream);
     
-    tensor_allreduce_sum(output_flat, mpi_rank_, mpi_world_size_, stream);
-    
     output_flat.reshape({batch, seq_len, hidden_size});
     if (output.size() == 0) output = Tensor({batch, seq_len, hidden_size});
     CHECK_CUDA(cudaMemcpyAsync(output.data(), output_flat.data(), output.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -1125,9 +1014,6 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
 
 // ShortConv Implementation
 ShortConv::ShortConv(int layer_idx) : layer_idx_(layer_idx) {
-    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
-    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
-
     std::stringstream ss_conv, ss_in, ss_out;
     ss_conv << "layers." << layer_idx << ".conv.conv.weight";
     ss_in << "layers." << layer_idx << ".conv.in_proj.weight";
@@ -1251,22 +1137,12 @@ void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin
 
 // LFM2Model Implementation
 LFM2Model::LFM2Model(const std::string& model_file) {
-    int tp_size = 1;
-    MPI_Comm_size(g_tp_comm, &tp_size);
-    tp_enabled_ = (tp_size > 1);
-
     MPI_Comm_rank(g_pp_comm, &pp_rank_);
     MPI_Comm_size(g_pp_comm, &pp_size_);
 
-    if (tp_enabled_) {
-        // TP mode: each rank loads full layer list (weights are sliced inside layer/MLP/attn).
-        layer_begin_ = 0;
-        layer_end_ = NUM_HIDDEN_LAYERS;
-    } else {
-        // PP mode: contiguous block partition: [begin, end)
-        layer_begin_ = (size_t)((uint64_t)NUM_HIDDEN_LAYERS * (uint64_t)pp_rank_ / (uint64_t)pp_size_);
-        layer_end_   = (size_t)((uint64_t)NUM_HIDDEN_LAYERS * (uint64_t)(pp_rank_ + 1) / (uint64_t)pp_size_);
-    }
+    // PP mode: contiguous block partition: [begin, end)
+    layer_begin_ = (size_t)((uint64_t)NUM_HIDDEN_LAYERS * (uint64_t)pp_rank_ / (uint64_t)pp_size_);
+    layer_end_   = (size_t)((uint64_t)NUM_HIDDEN_LAYERS * (uint64_t)(pp_rank_ + 1) / (uint64_t)pp_size_);
 
     if (pp_rank_ == 0) std::cout << "Loading LFM2-8B-A1B model from " << model_file << std::endl;
     
@@ -1282,16 +1158,16 @@ LFM2Model::LFM2Model(const std::string& model_file) {
 }
 
 void LFM2Model::load_embeddings() {
-    if (tp_enabled_ || pp_size_ == 1 || pp_rank_ == 0) {
-        if (pp_rank_ == 0) std::cout << "Loading embeddings..." << std::endl;
-        embed_tokens_ = Tensor::load_from_file("embed_tokens.weight");
-        if (pp_rank_ == 0) std::cout << "  Embeddings shape: " << embed_tokens_.size(0) << " x " << embed_tokens_.size(1) << std::endl;
-    }
+    // Only stage 0 needs token embeddings.
+    if (pp_size_ != 1 && pp_rank_ != 0) return;
+    if (pp_rank_ == 0) std::cout << "Loading embeddings..." << std::endl;
+    embed_tokens_ = Tensor::load_from_file("embed_tokens.weight");
+    if (pp_rank_ == 0) std::cout << "  Embeddings shape: " << embed_tokens_.size(0) << " x " << embed_tokens_.size(1) << std::endl;
 }
 
 void LFM2Model::load_layers() {
     if (pp_rank_ == 0) {
-        std::cout << "Loading decoder layers" << (tp_enabled_ ? " (tensor-parallel)" : " (pipeline partitioned)") << "..." << std::endl;
+        std::cout << "Loading decoder layers (pipeline partitioned)..." << std::endl;
         std::cout << "  pp_size=" << pp_size_ << ", NUM_HIDDEN_LAYERS=" << NUM_HIDDEN_LAYERS << std::endl;
     }
 
@@ -1299,7 +1175,7 @@ void LFM2Model::load_layers() {
     layers_.reserve(local_count);
     for (size_t i = layer_begin_; i < layer_end_; i++) {
         bool is_attention = (LAYER_TYPES[i] == 0);
-        if (!tp_enabled_ && pp_rank_ == 0) {
+        if (pp_rank_ == 0) {
             std::cout << "  Stage " << pp_rank_ << " loads Layer " << i << ": "
                       << (is_attention ? "Attention" : "Conv") << std::endl;
         }
@@ -1308,9 +1184,8 @@ void LFM2Model::load_layers() {
 }
 
 void LFM2Model::load_output_layers() {
-    // TP mode: every rank needs output layers.
-    // PP mode: only the last stage needs the final norm + lm_head.
-    if (!tp_enabled_ && !(pp_size_ == 1 || pp_rank_ == pp_size_ - 1)) return;
+    // Only the last stage needs the final norm + lm_head.
+    if (!(pp_size_ == 1 || pp_rank_ == pp_size_ - 1)) return;
 
     if (pp_rank_ == 0) std::cout << "Loading output layers..." << std::endl;
 
@@ -1339,42 +1214,6 @@ void LFM2Model::forward(const std::vector<int>& input_ids, Tensor& logits) {
 void LFM2Model::forward_batch(const int* input_ids_device, size_t batch, size_t seq_len, Tensor& logits, cudaStream_t stream) {
     if (batch == 0 || seq_len == 0) {
         logits = Tensor();
-        return;
-    }
-
-    // TP path (validation compatibility): run full model on every rank using sliced weights + AllReduce.
-    if (tp_enabled_) {
-        Tensor hidden_states({batch, seq_len, HIDDEN_SIZE});
-
-        const int total_tokens = (int)(batch * seq_len);
-        const int hidden = (int)HIDDEN_SIZE;
-        embedding_lookup_kernel<<<total_tokens, 256, 0, stream>>>(embed_tokens_.data(), input_ids_device, hidden_states.data(), total_tokens, hidden);
-        CHECK_CUDA(cudaGetLastError());
-
-        Tensor cos({seq_len, HEAD_DIM});
-        Tensor sin({seq_len, HEAD_DIM});
-        rotary_emb_->forward(seq_len, cos, sin, stream);
-
-        Tensor* attention_mask = nullptr;
-        for (size_t i = 0; i < layers_.size(); i++) {
-            Tensor output({batch, seq_len, HIDDEN_SIZE});
-            layers_[i]->forward(hidden_states, cos, sin, attention_mask, output, stream);
-            hidden_states = std::move(output);
-        }
-
-        Tensor normed_output({batch, seq_len, HIDDEN_SIZE});
-        norm_->forward(hidden_states, normed_output, stream);
-
-        Tensor last_hidden_flat({batch, HIDDEN_SIZE});
-        gather_last_token_kernel<<<(int)batch, 256, 0, stream>>>(normed_output.data(), last_hidden_flat.data(), (int)batch, (int)seq_len, (int)HIDDEN_SIZE);
-        CHECK_CUDA(cudaGetLastError());
-
-        if (logits.size() != batch * VOCAB_SIZE) {
-            logits = Tensor({batch, VOCAB_SIZE});
-        } else {
-            logits.reshape({batch, VOCAB_SIZE});
-        }
-        tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, logits, stream);
         return;
     }
 

@@ -31,24 +31,14 @@ private:
 class MLP {
 public:
     MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file);
-    void forward(const Tensor& x, Tensor& y);
-    void forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce = true);
+    void forward(const Tensor& x, Tensor& y, cudaStream_t stream = 0);
     
 private:
     Tensor w1_;  // up projection
     Tensor w3_;  // gate projection
     Tensor w2_;  // down projection
 
-    // Workspace buffers (reduce per-forward cudaMalloc in MoE expert loop)
-    Tensor gate_storage_;
-    Tensor gate_silu_storage_;
-    Tensor up_storage_;
-    Tensor hidden_storage_;
-    Tensor y_storage_;
-    
-    // [TP 추가] Tensor Parallelism 상태
-    int mpi_rank_;
-    int mpi_world_size_;
+    // (Implementation uses thread-local workspaces for thread safety)
 };
 
 // Sparse MoE Block
@@ -87,17 +77,6 @@ private:
     cudaStream_t meta_stream_ = nullptr;
     cudaEvent_t meta_ready_event_ = nullptr;
     
-    // [TP 추가]
-    int mpi_rank_;
-    int mpi_world_size_;
-
-    // Expert-parallel GPU execution resources (single-rank only)
-    std::vector<cudaStream_t> expert_streams_;
-    std::vector<cudaEvent_t> expert_done_events_;
-    cudaEvent_t gather_done_event_ = nullptr;
-    int num_expert_streams_ = 0;
-    bool expert_parallel_initialized_ = false;
-    
     void route_tokens(const Tensor& router_logits, cudaStream_t stream = 0);
 };
 
@@ -116,10 +95,6 @@ private:
     std::unique_ptr<RMSNorm> q_layernorm_;
     std::unique_ptr<RMSNorm> k_layernorm_;
     int layer_idx_;
-    
-    // [TP 추가]
-    int mpi_rank_;
-    int mpi_world_size_;
 };
 
 // Short Convolution (Mamba-style)
@@ -136,10 +111,6 @@ private:
     Tensor out_proj_weight_;
     Tensor out_proj_bias_;
     int layer_idx_;
-    
-    // [TP 추가] ShortConv는 보통 TP를 안하거나 복제하지만, 구조상 추가해둠
-    int mpi_rank_;
-    int mpi_world_size_;
 };
 
 // Decoder Layer

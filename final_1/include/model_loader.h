@@ -14,8 +14,7 @@ public:
     ~ModelLoader();
     
     // Load a tensor by name
-    // [Note] In TP implementation, this loads the FULL tensor to GPU.
-    // Slicing is handled by load_and_slice_tensor in model.cu to keep loader simple.
+    // Loads the full tensor to GPU.
     Tensor load_tensor(const std::string& name);
     
     // Check if tensor exists

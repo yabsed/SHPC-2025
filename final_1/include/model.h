@@ -39,9 +39,6 @@ private:
     // RoPE
     std::unique_ptr<RotaryEmbedding> rotary_emb_;
 
-    // Execution mode: TP for validation compatibility, PP for performance.
-    bool tp_enabled_ = false;
-
     // Pipeline-parallel (layer-parallel) stage info
     int pp_rank_ = 0;
     int pp_size_ = 1;
