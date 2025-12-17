@@ -20,6 +20,65 @@ extern MPI_Comm g_tp_comm;
 std::unique_ptr<ModelLoader> g_model_loader;
 
 // ============================================================================
+// P2P Communication Helpers
+// ============================================================================
+
+// 최대 TP 사이즈 (GPU 개수)
+#define MAX_TP_SIZE 8
+
+// P2P 상태 관리 구조체 (싱글톤)
+struct P2PState {
+    bool initialized = false;
+    float* peer_ptrs[MAX_TP_SIZE]; // 다른 GPU의 메모리 주소를 저장
+    int world_size = 0;
+    int rank = 0;
+    
+    // P2P 초기화: 모든 GPU가 서로 접근 가능하도록 설정하고 주소 교환
+    void init(int r, int ws, MPI_Comm comm) {
+        if (initialized) return;
+        rank = r;
+        world_size = ws;
+        if (world_size > MAX_TP_SIZE) {
+            fprintf(stderr, "TP size %d > MAX_TP_SIZE %d\n", world_size, MAX_TP_SIZE);
+            exit(1);
+        }
+
+        // 1. P2P 접근 활성화 (NVLink/PCIe 직접 연결)
+        for (int i = 0; i < world_size; i++) {
+            if (i != rank) {
+                // 특정 GPU와의 P2P 접근 활성화 시도
+                cudaError_t err = cudaDeviceEnablePeerAccess(i, 0);
+                // 이미 활성화되어 있거나(cudaErrorPeerAccessAlreadyEnabled) 성공하면 OK
+                if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
+                    // P2P 지원 안되면 기존 방식 써야 함 (여기서는 강제 진행 경고만)
+                    // 실제 상용 코드에서는 fallback 로직이 필요하나, 과제 환경상 무시
+                    // fprintf(stderr, "Warning: P2P access to dev %d failed (rank %d)\n", i, rank);
+                }
+            }
+        }
+        initialized = true;
+    }
+};
+
+static P2PState g_p2p_state;
+
+// P2P 리덕션 커널: 각 스레드가 동료 GPU의 데이터를 직접 읽어와서 합산
+__global__ void p2p_allreduce_kernel(float* dest, float** src_ptrs, int count, int rank, int world_size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+
+    float sum = 0.0f;
+    // 모든 GPU(자신 포함)의 버퍼에서 읽어옴
+    for (int i = 0; i < world_size; i++) {
+        // src_ptrs[i]는 i번 랭크의 GPU 메모리 주소
+        // 주의: 자기 자신(rank)의 데이터도 src_ptrs[rank]에 있으므로 읽어서 더함
+        float val = src_ptrs[i][idx];
+        sum += val;
+    }
+    dest[idx] = sum;
+}
+
+// ============================================================================
 // CUDA Kernels
 // ============================================================================
 
@@ -633,44 +692,54 @@ Tensor load_and_slice_tensor(const std::string& name, SliceType slice_type, int 
     return sliced_tensor;
 }
 
+// ----------------------------------------------------------------------------
+// [REPLACED] tensor_allreduce_sum with Direct P2P Access
+// ----------------------------------------------------------------------------
 void tensor_allreduce_sum(Tensor& t, int rank, int world_size, cudaStream_t stream = 0) {
     if (world_size == 1) return;
-    
-    size_t count = t.size();
-    const size_t bytes = count * sizeof(float);
 
-    // Host-staging fallback (pinned buffer reused to reduce overhead)
-    // [Thread-Safety] Use thread_local buffer so each OpenMP thread has its own buffer.
-    struct PinnedHostBuffer {
-        float* ptr = nullptr;
-        size_t capacity = 0;
-        ~PinnedHostBuffer() {
-            if (ptr != nullptr) cudaFreeHost(ptr);
+    // NOTE:
+    // The previous implementation attempted to all-reduce by exchanging raw device pointers
+    // between MPI ranks and doing direct loads from peer pointers in a CUDA kernel.
+    // That only works for multi-GPU within a *single process*. Under MPI (multi-process),
+    // raw device pointers from other ranks are invalid in this rank's address space unless
+    // CUDA IPC memory handles are used. That leads to cudaErrorIllegalAddress.
+    //
+    // For correctness and portability, do a host-staged MPI_Allreduce.
+    // (If your MPI is CUDA-aware, a direct device-pointer MPI_Allreduce would be faster.
+    //  This version prioritizes correctness.)
+    (void)rank;
+
+    const size_t count = t.size();
+    if (count == 0) return;
+
+    static thread_local float* h_buf = nullptr;
+    static thread_local size_t h_cap = 0;
+
+    if (h_cap < count) {
+        if (h_buf) {
+            CHECK_CUDA(cudaFreeHost(h_buf));
         }
-        float* get(size_t n) {
-            if (n > capacity) {
-                if (ptr != nullptr) CHECK_CUDA(cudaFreeHost(ptr));
-                CHECK_CUDA(cudaMallocHost(&ptr, n * sizeof(float)));
-                capacity = n;
-            }
-            return ptr;
-        }
-    };
+        CHECK_CUDA(cudaMallocHost(&h_buf, count * sizeof(float)));
+        h_cap = count;
+    }
 
-    static thread_local PinnedHostBuffer host;
-    float* host_buffer = host.get(count);
+    // D2H
+    CHECK_CUDA(cudaMemcpyAsync(h_buf, t.data(), count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
 
-    // [Optimization for Pipeline]
-    // Even though we do not use NCCL, we use the fact that main.cpp is multi-threaded.
-    // cpu-blocking here (cudaStreamSynchronize) effectively yields the CPU core to another thread
-    // which can process the next micro-batch.
-    
-    CHECK_CUDA(cudaMemcpyAsync(host_buffer, t.data(), bytes, cudaMemcpyDeviceToHost, stream));
-    CHECK_CUDA(cudaStreamSynchronize(stream)); // Blocks this thread, but allows others to run
-    
-    MPI_Allreduce(MPI_IN_PLACE, host_buffer, (int)count, MPI_FLOAT, MPI_SUM, g_tp_comm);
-    
-    CHECK_CUDA(cudaMemcpyAsync(t.data(), host_buffer, bytes, cudaMemcpyHostToDevice, stream));
+    // MPI allreduce on host buffer (chunked to avoid int overflow)
+    size_t offset = 0;
+    while (offset < count) {
+        const size_t remaining = count - offset;
+        const int chunk = (int)std::min(remaining, (size_t)INT_MAX);
+        MPI_Allreduce(MPI_IN_PLACE, h_buf + offset, chunk, MPI_FLOAT, MPI_SUM, g_tp_comm);
+        offset += (size_t)chunk;
+    }
+
+    // H2D
+    CHECK_CUDA(cudaMemcpyAsync(t.data(), h_buf, count * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
 // ============================================================================
@@ -775,6 +844,11 @@ struct MoeThreadWorkspace {
     
     int* d_map_indices = nullptr;
     float* d_weights = nullptr;
+
+    // [수정 1] 정렬된 입력/출력을 위한 영속적 버퍼 추가
+    float* d_sorted_input = nullptr;
+    float* d_sorted_output = nullptr;
+    size_t sorted_capacity = 0; // float 개수 기준 용량
     
     void* d_scan_temp = nullptr;
     size_t scan_temp_bytes = 0;
@@ -801,6 +875,11 @@ struct MoeThreadWorkspace {
         if (h_expert_offsets) cudaFreeHost(h_expert_offsets);
         if (d_map_indices) cudaFree(d_map_indices);
         if (d_weights) cudaFree(d_weights);
+        
+        // [수정 2] 버퍼 해제 추가
+        if (d_sorted_input) cudaFree(d_sorted_input);
+        if (d_sorted_output) cudaFree(d_sorted_output);
+
         if (d_scan_temp) cudaFree(d_scan_temp);
         
         if (meta_stream) cudaStreamDestroy(meta_stream);
@@ -894,7 +973,7 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     size_t num_tokens = batch * seq_len;
     
     MoeThreadWorkspace& ws = get_moe_workspace();
-    ws.init_streams(); // Ensure streams exist for this thread
+    ws.init_streams(); 
 
     // Ensure common buffers exist
     if (!ws.d_expert_counts) {
@@ -964,10 +1043,19 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
                                                              ws.d_map_indices, ws.d_weights,
                                                              ws.d_expert_write_pos, total_assignments, NUM_EXPERTS_PER_TOK);
     
+    // [수정 3] Tensor 객체 대신 Workspace 버퍼 사용
     // 7. Gather
-    Tensor sorted_input({(size_t)total_assignments, hidden_size});
+    size_t needed_elems = (size_t)total_assignments * hidden_size;
+    if (ws.sorted_capacity < needed_elems) {
+        if (ws.d_sorted_input) CHECK_CUDA(cudaFree(ws.d_sorted_input));
+        if (ws.d_sorted_output) CHECK_CUDA(cudaFree(ws.d_sorted_output));
+        CHECK_CUDA(cudaMalloc(&ws.d_sorted_input, needed_elems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&ws.d_sorted_output, needed_elems * sizeof(float)));
+        ws.sorted_capacity = needed_elems;
+    }
+
     blocks = (total_assignments * hidden_size + threads - 1) / threads;
-    gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(x_flat.data(), sorted_input.data(), ws.d_map_indices, 
+    gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(x_flat.data(), ws.d_sorted_input, ws.d_map_indices, 
                                                             total_assignments, hidden_size);
 
     // Initialize expert streams if needed
@@ -981,8 +1069,6 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     }
     
     // 8. Batch Execution
-    Tensor sorted_output({(size_t)total_assignments, hidden_size});
-
     // Sync metadata
     CHECK_CUDA(cudaStreamSynchronize(ws.meta_stream));
 
@@ -1001,10 +1087,11 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
             int offset = expert_offsets[e];
             cudaStream_t estream = ws.expert_streams[(int)(e % ws.expert_streams.size())];
 
+            // [수정 4] Raw 포인터를 Tensor View로 감싸서 전달 (copy=false 중요)
             Tensor expert_in_view({(size_t)count, hidden_size},
-                                  sorted_input.data() + offset * hidden_size, false);
+                                  ws.d_sorted_input + offset * hidden_size, false);
             Tensor expert_out_view({(size_t)count, hidden_size},
-                                   sorted_output.data() + offset * hidden_size, false);
+                                   ws.d_sorted_output + offset * hidden_size, false);
 
             experts_[e].forward(expert_in_view, expert_out_view, estream, true);
         }
@@ -1019,8 +1106,9 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
             int count = expert_counts[e];
             if (count == 0) continue;
             int offset = expert_offsets[e];
-            Tensor expert_in_view({(size_t)count, hidden_size}, sorted_input.data() + offset * hidden_size, false);
-            Tensor expert_out_view({(size_t)count, hidden_size}, sorted_output.data() + offset * hidden_size, false);
+            // [수정 4] Raw 포인터를 Tensor View로 감싸서 전달
+            Tensor expert_in_view({(size_t)count, hidden_size}, ws.d_sorted_input + offset * hidden_size, false);
+            Tensor expert_out_view({(size_t)count, hidden_size}, ws.d_sorted_output + offset * hidden_size, false);
             experts_[e].forward(expert_in_view, expert_out_view, stream, false);
         }
     }
@@ -1029,7 +1117,8 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     y = Tensor({batch, seq_len, hidden_size});
     y.zero(); 
     
-    scatter_moe_output_kernel<<<blocks, threads, 0, stream>>>(sorted_output.data(), y.data(), 
+    // [수정 5] sorted_output 대신 Workspace 버퍼 사용
+    scatter_moe_output_kernel<<<blocks, threads, 0, stream>>>(ws.d_sorted_output, y.data(), 
                                                               ws.d_map_indices, ws.d_weights,
                                                               total_assignments, hidden_size);
 
