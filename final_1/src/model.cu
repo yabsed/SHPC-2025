@@ -10,10 +10,9 @@
 #include <climits>
 #include <mpi.h>
 #include <cuda_runtime.h>
-
 #include <cub/cub.cuh>
-
 #include <cmath>
+#include <vector>
 
 extern MPI_Comm g_tp_comm;
 
@@ -24,7 +23,7 @@ std::unique_ptr<ModelLoader> g_model_loader;
 // CUDA Kernels
 // ============================================================================
 
-// [Embedding] Gather token embeddings: out is (total_tokens, hidden)
+// [Embedding] Gather token embeddings
 __global__ void embedding_lookup_kernel(const float* __restrict__ embed,
                                        const int* __restrict__ ids,
                                        float* __restrict__ out,
@@ -41,7 +40,7 @@ __global__ void embedding_lookup_kernel(const float* __restrict__ embed,
         dst[i] = src[i];
 }
 
-// [Last Token] Gather last hidden state for each batch element: last is (batch, hidden)
+// [Last Token] Gather last hidden state
 __global__ void gather_last_token_kernel(const float* __restrict__ normed,
                                         float* __restrict__ last,
                                         int batch, int seq_len, int hidden) {
@@ -57,7 +56,7 @@ __global__ void gather_last_token_kernel(const float* __restrict__ normed,
         dst[i] = src[i];
 }
 
-// [MoE Routing]: compute top-k expert indices/weights per token on GPU
+// [MoE Routing]
 __global__ void moe_topk_route_kernel(const float* __restrict__ router_logits,
                                       const float* __restrict__ expert_bias,
                                       int num_tokens,
@@ -103,7 +102,7 @@ __global__ void moe_topk_route_kernel(const float* __restrict__ router_logits,
         topk_weights[out_base + k] = selected_w[k] * ROUTED_SCALING_FACTOR;
 }
 
-// [MoE Gather/Scatter]
+// [MoE Gather/Scatter Kernels]
 __global__ void gather_moe_input_kernel(const float* x, float* sorted_x, const int* map_indices, 
                                         int num_assignments, int hidden) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -120,7 +119,6 @@ __global__ void scatter_moe_output_kernel(const float* sorted_output, float* y,
     atomicAdd(&y[map_indices[row] * hidden + idx % hidden], sorted_output[idx] * weights[row]);
 }
 
-// [MoE Sort]
 __global__ void compute_expert_counts_kernel(const int* topk_indices, int* expert_counts, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) atomicAdd(&expert_counts[topk_indices[idx]], 1);
@@ -135,7 +133,6 @@ __global__ void scatter_moe_index_kernel(const int* topk_indices, const float* t
     map_indices[pos] = idx / k;
     sorted_weights[pos] = topk_weights[idx];
 }
-
 // [Attention] Permute (B, S, H, D) -> (B, H, S, D)
 __global__ void permute_0213_kernel(const float* src, float* dst, int B, int S, int H, int D) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -594,8 +591,8 @@ void launch_short_conv_split_gate(const Tensor& BCx, Tensor& B, Tensor& C, Tenso
 
 enum class SliceType {
     NONE,
-    ROW,    // Split along dimension 0
-    COLUMN  // Split along dimension 1
+    ROW,
+    COLUMN
 };
 
 Tensor load_and_slice_tensor(const std::string& name, SliceType slice_type, int rank, int world_size) {
@@ -639,66 +636,11 @@ Tensor load_and_slice_tensor(const std::string& name, SliceType slice_type, int 
 void tensor_allreduce_sum(Tensor& t, int rank, int world_size, cudaStream_t stream = 0) {
     if (world_size == 1) return;
     
-    // If we are using host staging (default), we handle synchronization inside the staging block.
-    // If we are using CUDA-aware MPI, we might need to sync.
-    // However, since we modified the host staging block to be stream-aware, 
-    // we can remove the top-level sync if we are sure we fall through to host staging.
-    // But to be safe for CUDA-aware paths (which are rare/disabled by default), keep it conditional.
-    
     size_t count = t.size();
-
-    const char* enable_cuda_aware = std::getenv("SHPC_CUDA_AWARE_MPI");
-    const char* disable_cuda_aware = std::getenv("SHPC_DISABLE_CUDA_AWARE_MPI");
-    bool use_cuda_aware = (enable_cuda_aware && std::strcmp(enable_cuda_aware, "0") != 0) &&
-                          !(disable_cuda_aware && std::strcmp(disable_cuda_aware, "0") != 0);
-
-    // NOTE: Some MPI+UCX builds are CUDA-aware only for smaller payloads; large device-buffer
-    // collectives can fail with MPI_ERR_TRUNCATE. Make the choice purely from message size so
-    // every rank follows the same path.
-    // Default: disable CUDA-aware collectives (device pointer) because some UCX/OpenMPI
-    // configurations intermittently fail with MPI_ERR_TRUNCATE at moderate message sizes.
-    // Opt-in by setting SHPC_CUDA_AWARE_MAX_BYTES (>0).
-    constexpr size_t kCudaAwareMaxBytesDefault = 0;
-    size_t cuda_aware_max_bytes = kCudaAwareMaxBytesDefault;
-    if (const char* env_max = std::getenv("SHPC_CUDA_AWARE_MAX_BYTES")) {
-        long long v = std::atoll(env_max);
-        if (v > 0) cuda_aware_max_bytes = (size_t)v;
-    }
     const size_t bytes = count * sizeof(float);
 
-    // Optional: chunked CUDA-aware Allreduce to avoid MPI_ERR_TRUNCATE on large payloads.
-    // Enabled when SHPC_CUDA_AWARE_CHUNK_BYTES > 0.
-    size_t cuda_aware_chunk_bytes = 0;
-    if (const char* env_chunk = std::getenv("SHPC_CUDA_AWARE_CHUNK_BYTES")) {
-        long long v = std::atoll(env_chunk);
-        if (v > 0) cuda_aware_chunk_bytes = (size_t)v;
-    }
-
-    if (use_cuda_aware && cuda_aware_chunk_bytes > 0 && count > 0) {
-        if (stream) CHECK_CUDA(cudaStreamSynchronize(stream)); // Sync required for CUDA-aware MPI
-        size_t chunk_elems = cuda_aware_chunk_bytes / sizeof(float);
-        if (chunk_elems == 0) chunk_elems = 1;
-        if (chunk_elems > (size_t)INT_MAX) chunk_elems = (size_t)INT_MAX;
-
-        bool ok = true;
-        for (size_t off = 0; off < count; off += chunk_elems) {
-            int c = (int)std::min(chunk_elems, count - off);
-            int rc = MPI_Allreduce(MPI_IN_PLACE, t.data() + off, c, MPI_FLOAT, MPI_SUM, g_tp_comm);
-            if (rc != MPI_SUCCESS) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return;
-    }
-
-    if (use_cuda_aware && cuda_aware_max_bytes > 0 && count <= (size_t)INT_MAX && bytes <= cuda_aware_max_bytes) {
-        if (stream) CHECK_CUDA(cudaStreamSynchronize(stream)); // Sync required for CUDA-aware MPI
-        int rc = MPI_Allreduce(MPI_IN_PLACE, t.data(), (int)count, MPI_FLOAT, MPI_SUM, g_tp_comm);
-        if (rc == MPI_SUCCESS) return;
-    }
-
     // Host-staging fallback (pinned buffer reused to reduce overhead)
+    // [Thread-Safety] Use thread_local buffer so each OpenMP thread has its own buffer.
     struct PinnedHostBuffer {
         float* ptr = nullptr;
         size_t capacity = 0;
@@ -718,14 +660,17 @@ void tensor_allreduce_sum(Tensor& t, int rank, int world_size, cudaStream_t stre
     static thread_local PinnedHostBuffer host;
     float* host_buffer = host.get(count);
 
-    // Use async copies with the provided stream
+    // [Optimization for Pipeline]
+    // Even though we do not use NCCL, we use the fact that main.cpp is multi-threaded.
+    // cpu-blocking here (cudaStreamSynchronize) effectively yields the CPU core to another thread
+    // which can process the next micro-batch.
+    
     CHECK_CUDA(cudaMemcpyAsync(host_buffer, t.data(), bytes, cudaMemcpyDeviceToHost, stream));
-    CHECK_CUDA(cudaStreamSynchronize(stream)); // Wait for D2H
+    CHECK_CUDA(cudaStreamSynchronize(stream)); // Blocks this thread, but allows others to run
     
     MPI_Allreduce(MPI_IN_PLACE, host_buffer, (int)count, MPI_FLOAT, MPI_SUM, g_tp_comm);
     
     CHECK_CUDA(cudaMemcpyAsync(t.data(), host_buffer, bytes, cudaMemcpyHostToDevice, stream));
-    // No need to sync here; subsequent kernels in the stream will wait for this H2D
 }
 
 // ============================================================================
@@ -754,7 +699,6 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allre
         num_tokens = x.size(0) * x.size(1);
         hidden_size = x.size(2);
     } else {
-        // 2D case (MoE)
         num_tokens = x.size(0);
         hidden_size = x.size(1);
     }
@@ -764,58 +708,134 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allre
     // Create 2D view for calculation
     Tensor x_flat = (x.ndim() == 3) ? x.view({num_tokens, hidden_size}) : x;
     
-    // 1. Column Parallel Part (W1, W3)
-    if (gate_storage_.size() == 0 || gate_storage_.ndim() != 2 || gate_storage_.size(1) != intermediate_size_local || gate_storage_.size(0) < num_tokens) {
-        gate_storage_ = Tensor({num_tokens, intermediate_size_local});
-    }
-    if (gate_silu_storage_.size() == 0 || gate_silu_storage_.ndim() != 2 || gate_silu_storage_.size(1) != intermediate_size_local || gate_silu_storage_.size(0) < num_tokens) {
-        gate_silu_storage_ = Tensor({num_tokens, intermediate_size_local});
-    }
-    if (up_storage_.size() == 0 || up_storage_.ndim() != 2 || up_storage_.size(1) != intermediate_size_local || up_storage_.size(0) < num_tokens) {
-        up_storage_ = Tensor({num_tokens, intermediate_size_local});
-    }
-    if (hidden_storage_.size() == 0 || hidden_storage_.ndim() != 2 || hidden_storage_.size(1) != intermediate_size_local || hidden_storage_.size(0) < num_tokens) {
-        hidden_storage_ = Tensor({num_tokens, intermediate_size_local});
-    }
-    if (y_storage_.size() == 0 || y_storage_.ndim() != 2 || y_storage_.size(1) != hidden_size || y_storage_.size(0) < num_tokens) {
-        y_storage_ = Tensor({num_tokens, hidden_size});
-    }
+    // [Thread Safety Fix]
+    // Use static thread_local buffers instead of class members to prevent race conditions 
+    // when multiple OpenMP threads call forward() on the same MLP object.
+    static thread_local Tensor tls_gate_storage;
+    static thread_local Tensor tls_gate_silu_storage;
+    static thread_local Tensor tls_up_storage;
+    static thread_local Tensor tls_hidden_storage;
+    static thread_local Tensor tls_y_storage;
 
-    Tensor gate({num_tokens, intermediate_size_local}, gate_storage_.data(), false);
+    // Resize buffers if needed (simple capacity check)
+    auto ensure_size = [](Tensor& t, size_t rows, size_t cols) {
+        if (t.size() == 0 || t.size(0) < rows || t.size(1) != cols) {
+            t = Tensor({rows, cols});
+        }
+    };
+
+    ensure_size(tls_gate_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_gate_silu_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_up_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_hidden_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_y_storage, num_tokens, hidden_size);
+
+    // 1. Column Parallel Part (W1, W3)
+    Tensor gate({num_tokens, intermediate_size_local}, tls_gate_storage.data(), false);
     tensor_ops::matmul_transposed(x_flat, w1_, gate, stream);
     
-    Tensor gate_silu({num_tokens, intermediate_size_local}, gate_silu_storage_.data(), false);
+    Tensor gate_silu({num_tokens, intermediate_size_local}, tls_gate_silu_storage.data(), false);
     tensor_ops::silu(gate, gate_silu, stream);
     
-    Tensor up({num_tokens, intermediate_size_local}, up_storage_.data(), false);
+    Tensor up({num_tokens, intermediate_size_local}, tls_up_storage.data(), false);
     tensor_ops::matmul_transposed(x_flat, w3_, up, stream);
     
-    Tensor hidden({num_tokens, intermediate_size_local}, hidden_storage_.data(), false);
+    Tensor hidden({num_tokens, intermediate_size_local}, tls_hidden_storage.data(), false);
     tensor_ops::mul(gate_silu, up, hidden, stream);
     
     // 2. Row Parallel Part (W2)
-    Tensor y_flat({num_tokens, hidden_size}, y_storage_.data(), false);
+    Tensor y_flat({num_tokens, hidden_size}, tls_y_storage.data(), false);
     tensor_ops::matmul_transposed(hidden, w2_, y_flat, stream);
     
-    // 3. All Reduce (optional)
-    // For MoE experts, num_tokens can vary per expert; reducing per-expert can trigger
-    // MPI_ERR_TRUNCATE if ranks diverge. In that case we reduce once at the MoE block output.
+    // 3. All Reduce
     if (do_allreduce) {
         tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_, stream);
     }
     
-    // Reshape output to match input shape
-    // But y might be provided with specific shape or empty.
-    // If x was 3D, y should be 3D. If x was 2D, y should be 2D.
-    
     if (y.size() == 0) {
-        y = Tensor(x.shape()); // Allocate same shape as x
+        y = Tensor(x.shape());
     }
 
     CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(), y.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 }
 
 // SparseMoeBlock Implementation
+
+// [Thread Safety] Workspace structure for MoE to handle per-thread buffers
+struct MoeThreadWorkspace {
+    int* d_topk_indices = nullptr;
+    float* d_topk_weights = nullptr;
+    
+    int* d_expert_counts = nullptr;
+    int* d_expert_offsets = nullptr;
+    int* d_expert_write_pos = nullptr;
+    
+    int* h_expert_counts = nullptr;
+    int* h_expert_offsets = nullptr;
+    
+    int* d_map_indices = nullptr;
+    float* d_weights = nullptr;
+    
+    void* d_scan_temp = nullptr;
+    size_t scan_temp_bytes = 0;
+    
+    size_t topk_capacity = 0;
+    size_t map_capacity = 0;
+    
+    cudaStream_t meta_stream = nullptr;
+    cudaEvent_t meta_ready_event = nullptr;
+    
+    // For single-rank expert parallelism
+    std::vector<cudaStream_t> expert_streams;
+    std::vector<cudaEvent_t> expert_done_events;
+    cudaEvent_t gather_done_event = nullptr;
+    bool streams_initialized = false;
+
+    ~MoeThreadWorkspace() {
+        if (d_topk_indices) cudaFree(d_topk_indices);
+        if (d_topk_weights) cudaFree(d_topk_weights);
+        if (d_expert_counts) cudaFree(d_expert_counts);
+        if (d_expert_offsets) cudaFree(d_expert_offsets);
+        if (d_expert_write_pos) cudaFree(d_expert_write_pos);
+        if (h_expert_counts) cudaFreeHost(h_expert_counts);
+        if (h_expert_offsets) cudaFreeHost(h_expert_offsets);
+        if (d_map_indices) cudaFree(d_map_indices);
+        if (d_weights) cudaFree(d_weights);
+        if (d_scan_temp) cudaFree(d_scan_temp);
+        
+        if (meta_stream) cudaStreamDestroy(meta_stream);
+        if (meta_ready_event) cudaEventDestroy(meta_ready_event);
+        if (gather_done_event) cudaEventDestroy(gather_done_event);
+        
+        for (auto s : expert_streams) cudaStreamDestroy(s);
+        for (auto e : expert_done_events) cudaEventDestroy(e);
+    }
+
+    void init_streams() {
+        if (meta_stream) return;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&meta_stream, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaEventCreateWithFlags(&meta_ready_event, cudaEventDisableTiming));
+    }
+    
+    void init_expert_streams(int count) {
+        if (streams_initialized) return;
+        expert_streams.resize(count);
+        expert_done_events.resize(count);
+        for(int i=0; i<count; ++i) {
+             CHECK_CUDA(cudaStreamCreateWithFlags(&expert_streams[i], cudaStreamNonBlocking));
+             CHECK_CUDA(cudaEventCreateWithFlags(&expert_done_events[i], cudaEventDisableTiming));
+        }
+        CHECK_CUDA(cudaEventCreateWithFlags(&gather_done_event, cudaEventDisableTiming));
+        streams_initialized = true;
+    }
+};
+
+// Helper to access thread-local workspace
+static MoeThreadWorkspace& get_moe_workspace() {
+    static thread_local MoeThreadWorkspace ws;
+    return ws;
+}
+
 SparseMoeBlock::SparseMoeBlock(int layer_idx) {
     MPI_Comm_rank(g_tp_comm, &mpi_rank_);
     MPI_Comm_size(g_tp_comm, &mpi_world_size_);
@@ -838,73 +858,33 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
         ss_bias << "layers." << layer_idx << ".feed_forward.expert_bias";
         expert_bias_ = Tensor::load_from_file(ss_bias.str());
     }
-
-    // Allocate GPU sorting buffers
-    CHECK_CUDA(cudaMalloc(&d_expert_counts_, NUM_EXPERTS * sizeof(int)));
-    CHECK_CUDA(cudaMalloc(&d_expert_offsets_, NUM_EXPERTS * sizeof(int)));
-    CHECK_CUDA(cudaMalloc(&d_expert_write_pos_, NUM_EXPERTS * sizeof(int)));
-    CHECK_CUDA(cudaMallocHost(&h_expert_counts_, NUM_EXPERTS * sizeof(int)));
-    CHECK_CUDA(cudaMallocHost(&h_expert_offsets_, NUM_EXPERTS * sizeof(int)));
-
-    // Metadata stream/event for overlapping small D2H copies
-    CHECK_CUDA(cudaStreamCreateWithFlags(&meta_stream_, cudaStreamNonBlocking));
-    CHECK_CUDA(cudaEventCreateWithFlags(&meta_ready_event_, cudaEventDisableTiming));
-
-    // Expert-parallel GPU resources (only beneficial when mpi_world_size_ == 1)
-    // Keep it conservative to avoid creating too many streams.
-    num_expert_streams_ = (int)std::min<size_t>(8, NUM_EXPERTS);
-    expert_streams_.resize(num_expert_streams_);
-    expert_done_events_.resize(num_expert_streams_);
-    for (int i = 0; i < num_expert_streams_; i++) {
-        CHECK_CUDA(cudaStreamCreateWithFlags(&expert_streams_[i], cudaStreamNonBlocking));
-        CHECK_CUDA(cudaEventCreateWithFlags(&expert_done_events_[i], cudaEventDisableTiming));
-    }
-    CHECK_CUDA(cudaEventCreateWithFlags(&gather_done_event_, cudaEventDisableTiming));
-    expert_parallel_initialized_ = true;
+    
+    // Note: We skip member variable allocation here because we use thread-local workspaces
+    // to support multi-threaded pipelining in main.cpp. 
 }
 
 SparseMoeBlock::~SparseMoeBlock() {
-    if (d_topk_indices_ != nullptr) CHECK_CUDA(cudaFree(d_topk_indices_));
-    if (d_topk_weights_ != nullptr) CHECK_CUDA(cudaFree(d_topk_weights_));
-    if (d_map_indices_ != nullptr) CHECK_CUDA(cudaFree(d_map_indices_));
-    if (d_weights_ != nullptr) CHECK_CUDA(cudaFree(d_weights_));
-
-    if (d_expert_counts_ != nullptr) CHECK_CUDA(cudaFree(d_expert_counts_));
-    if (d_expert_offsets_ != nullptr) CHECK_CUDA(cudaFree(d_expert_offsets_));
-    if (d_expert_write_pos_ != nullptr) CHECK_CUDA(cudaFree(d_expert_write_pos_));
-    if (h_expert_counts_ != nullptr) CHECK_CUDA(cudaFreeHost(h_expert_counts_));
-    if (h_expert_offsets_ != nullptr) CHECK_CUDA(cudaFreeHost(h_expert_offsets_));
-
-    if (d_scan_temp_ != nullptr) CHECK_CUDA(cudaFree(d_scan_temp_));
-    if (meta_ready_event_ != nullptr) CHECK_CUDA(cudaEventDestroy(meta_ready_event_));
-    if (meta_stream_ != nullptr) CHECK_CUDA(cudaStreamDestroy(meta_stream_));
-
-    if (gather_done_event_ != nullptr) CHECK_CUDA(cudaEventDestroy(gather_done_event_));
-    for (auto ev : expert_done_events_) {
-        if (ev != nullptr) CHECK_CUDA(cudaEventDestroy(ev));
-    }
-    for (auto st : expert_streams_) {
-        if (st != nullptr) CHECK_CUDA(cudaStreamDestroy(st));
-    }
+    // Destructor doesn't need to free thread-local workspaces (they are static).
 }
 
 void SparseMoeBlock::route_tokens(const Tensor& router_logits, cudaStream_t stream) {
     size_t num_tokens = router_logits.size(0);
     size_t out_elems = num_tokens * NUM_EXPERTS_PER_TOK;
 
+    MoeThreadWorkspace& ws = get_moe_workspace();
+
     // Ensure device buffers
-    if (topk_capacity_tokens_ < num_tokens) {
-        if (d_topk_indices_ != nullptr) CHECK_CUDA(cudaFree(d_topk_indices_));
-        if (d_topk_weights_ != nullptr) CHECK_CUDA(cudaFree(d_topk_weights_));
-        CHECK_CUDA(cudaMalloc(&d_topk_indices_, out_elems * sizeof(int)));
-        CHECK_CUDA(cudaMalloc(&d_topk_weights_, out_elems * sizeof(float)));
-        topk_capacity_tokens_ = num_tokens;
+    if (ws.topk_capacity < num_tokens) {
+        if (ws.d_topk_indices) CHECK_CUDA(cudaFree(ws.d_topk_indices));
+        if (ws.d_topk_weights) CHECK_CUDA(cudaFree(ws.d_topk_weights));
+        CHECK_CUDA(cudaMalloc(&ws.d_topk_indices, out_elems * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&ws.d_topk_weights, out_elems * sizeof(float)));
+        ws.topk_capacity = num_tokens;
     }
 
-    // Run GPU routing
     const float* bias_ptr = (USE_EXPERT_BIAS && expert_bias_.size() > 0) ? expert_bias_.data() : nullptr;
     moe_topk_route_kernel<<<(int)num_tokens, 32, 0, stream>>>(router_logits.data(), bias_ptr, (int)num_tokens,
-                                                   d_topk_indices_, d_topk_weights_);
+                                                              ws.d_topk_indices, ws.d_topk_weights);
 }
 
 void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, cudaStream_t stream) {
@@ -912,6 +892,18 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
     size_t num_tokens = batch * seq_len;
+    
+    MoeThreadWorkspace& ws = get_moe_workspace();
+    ws.init_streams(); // Ensure streams exist for this thread
+
+    // Ensure common buffers exist
+    if (!ws.d_expert_counts) {
+        CHECK_CUDA(cudaMalloc(&ws.d_expert_counts, NUM_EXPERTS * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&ws.d_expert_offsets, NUM_EXPERTS * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&ws.d_expert_write_pos, NUM_EXPERTS * sizeof(int)));
+        CHECK_CUDA(cudaMallocHost(&ws.h_expert_counts, NUM_EXPERTS * sizeof(int)));
+        CHECK_CUDA(cudaMallocHost(&ws.h_expert_offsets, NUM_EXPERTS * sizeof(int)));
+    }
     
     Tensor x_flat = x.view({num_tokens, hidden_size});
     router_logits = Tensor({num_tokens, NUM_EXPERTS});
@@ -923,142 +915,124 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     int total_assignments = num_tokens * NUM_EXPERTS_PER_TOK;
 
     // 1. Reset counts
-    CHECK_CUDA(cudaMemsetAsync(d_expert_counts_, 0, NUM_EXPERTS * sizeof(int), stream));
+    CHECK_CUDA(cudaMemsetAsync(ws.d_expert_counts, 0, NUM_EXPERTS * sizeof(int), stream));
     
     // 2. Count experts
     int threads = 256;
     int blocks = (total_assignments + threads - 1) / threads;
-    compute_expert_counts_kernel<<<blocks, threads, 0, stream>>>(d_topk_indices_, d_expert_counts_, total_assignments);
+    compute_expert_counts_kernel<<<blocks, threads, 0, stream>>>(ws.d_topk_indices, ws.d_expert_counts, total_assignments);
 
-    // 3. Offsets on GPU (exclusive prefix-sum)
-    // d_expert_offsets_[i] = sum_{j<i} d_expert_counts_[j]
+    // 3. Offsets on GPU
     {
-        void* temp = d_scan_temp_;
-        size_t temp_bytes = scan_temp_bytes_;
+        void* temp = ws.d_scan_temp;
+        size_t temp_bytes = ws.scan_temp_bytes;
         CHECK_CUDA(cub::DeviceScan::ExclusiveSum(nullptr, temp_bytes,
-                                                 d_expert_counts_, d_expert_offsets_,
+                                                 ws.d_expert_counts, ws.d_expert_offsets,
                                                  (int)NUM_EXPERTS, stream));
-        if (temp == nullptr || temp_bytes > scan_temp_bytes_) {
-            if (d_scan_temp_ != nullptr) CHECK_CUDA(cudaFree(d_scan_temp_));
-            CHECK_CUDA(cudaMalloc(&d_scan_temp_, temp_bytes));
-            scan_temp_bytes_ = temp_bytes;
+        if (temp == nullptr || temp_bytes > ws.scan_temp_bytes) {
+            if (ws.d_scan_temp) CHECK_CUDA(cudaFree(ws.d_scan_temp));
+            CHECK_CUDA(cudaMalloc(&ws.d_scan_temp, temp_bytes));
+            ws.scan_temp_bytes = temp_bytes;
         }
-        CHECK_CUDA(cub::DeviceScan::ExclusiveSum(d_scan_temp_, scan_temp_bytes_,
-                                                 d_expert_counts_, d_expert_offsets_,
+        CHECK_CUDA(cub::DeviceScan::ExclusiveSum(ws.d_scan_temp, ws.scan_temp_bytes,
+                                                 ws.d_expert_counts, ws.d_expert_offsets,
                                                  (int)NUM_EXPERTS, stream));
     }
 
-    // 4. Initialize write positions from offsets (GPU -> GPU)
-    CHECK_CUDA(cudaMemcpyAsync(d_expert_write_pos_, d_expert_offsets_, NUM_EXPERTS * sizeof(int),
+    // 4. Initialize write positions
+    CHECK_CUDA(cudaMemcpyAsync(ws.d_expert_write_pos, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
                                cudaMemcpyDeviceToDevice, stream));
 
-    // 5. Kick off tiny metadata copy (counts + offsets) on a separate stream.
-    // This removes the early global sync; we will only sync right before launching per-expert MLPs.
-    CHECK_CUDA(cudaEventRecord(meta_ready_event_, stream));
-    CHECK_CUDA(cudaStreamWaitEvent(meta_stream_, meta_ready_event_, 0));
-    CHECK_CUDA(cudaMemcpyAsync(h_expert_counts_, d_expert_counts_, NUM_EXPERTS * sizeof(int),
-                               cudaMemcpyDeviceToHost, meta_stream_));
-    CHECK_CUDA(cudaMemcpyAsync(h_expert_offsets_, d_expert_offsets_, NUM_EXPERTS * sizeof(int),
-                               cudaMemcpyDeviceToHost, meta_stream_));
+    // 5. Kick off tiny metadata copy
+    CHECK_CUDA(cudaEventRecord(ws.meta_ready_event, stream));
+    CHECK_CUDA(cudaStreamWaitEvent(ws.meta_stream, ws.meta_ready_event, 0));
+    CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_counts, ws.d_expert_counts, NUM_EXPERTS * sizeof(int),
+                               cudaMemcpyDeviceToHost, ws.meta_stream));
+    CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_offsets, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
+                               cudaMemcpyDeviceToHost, ws.meta_stream));
     
-    // 6. Scatter Indices (GPU)
-    // Ensure buffers
-    if (map_capacity_ < (size_t)total_assignments) {
-        if (d_map_indices_ != nullptr) CHECK_CUDA(cudaFree(d_map_indices_));
-        if (d_weights_ != nullptr) CHECK_CUDA(cudaFree(d_weights_));
-        CHECK_CUDA(cudaMalloc(&d_map_indices_, total_assignments * sizeof(int)));
-        CHECK_CUDA(cudaMalloc(&d_weights_, total_assignments * sizeof(float)));
-        map_capacity_ = (size_t)total_assignments;
+    // 6. Scatter Indices
+    if (ws.map_capacity < (size_t)total_assignments) {
+        if (ws.d_map_indices) CHECK_CUDA(cudaFree(ws.d_map_indices));
+        if (ws.d_weights) CHECK_CUDA(cudaFree(ws.d_weights));
+        CHECK_CUDA(cudaMalloc(&ws.d_map_indices, total_assignments * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&ws.d_weights, total_assignments * sizeof(float)));
+        ws.map_capacity = (size_t)total_assignments;
     }
     
-    scatter_moe_index_kernel<<<blocks, threads, 0, stream>>>(d_topk_indices_, d_topk_weights_,
-                                                  d_map_indices_, d_weights_,
-                                                  d_expert_write_pos_, total_assignments, NUM_EXPERTS_PER_TOK);
+    scatter_moe_index_kernel<<<blocks, threads, 0, stream>>>(ws.d_topk_indices, ws.d_topk_weights,
+                                                             ws.d_map_indices, ws.d_weights,
+                                                             ws.d_expert_write_pos, total_assignments, NUM_EXPERTS_PER_TOK);
     
     // 7. Gather
     Tensor sorted_input({(size_t)total_assignments, hidden_size});
     blocks = (total_assignments * hidden_size + threads - 1) / threads;
-    gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(x_flat.data(), sorted_input.data(), d_map_indices_, 
-                                                 total_assignments, hidden_size);
+    gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(x_flat.data(), sorted_input.data(), ws.d_map_indices, 
+                                                            total_assignments, hidden_size);
 
-    // Mark gather completion for non-default streams
-    if (expert_parallel_initialized_ && mpi_world_size_ == 1 && num_expert_streams_ > 0) {
-        CHECK_CUDA(cudaEventRecord(gather_done_event_, stream));
-        for (int s = 0; s < num_expert_streams_; s++) {
-            CHECK_CUDA(cudaStreamWaitEvent(expert_streams_[s], gather_done_event_, 0));
+    // Initialize expert streams if needed
+    if (mpi_world_size_ == 1) ws.init_expert_streams(std::min<size_t>(8, NUM_EXPERTS));
+
+    if (mpi_world_size_ == 1 && ws.streams_initialized) {
+        CHECK_CUDA(cudaEventRecord(ws.gather_done_event, stream));
+        for (size_t s = 0; s < ws.expert_streams.size(); s++) {
+            CHECK_CUDA(cudaStreamWaitEvent(ws.expert_streams[s], ws.gather_done_event, 0));
         }
     }
     
-    // 4. Batch Execution
+    // 8. Batch Execution
     Tensor sorted_output({(size_t)total_assignments, hidden_size});
 
-    // Ensure expert metadata is available before we build per-expert views.
-    // (Tiny copy is overlapped with scatter/gather above.)
-    CHECK_CUDA(cudaStreamSynchronize(meta_stream_));
+    // Sync metadata
+    CHECK_CUDA(cudaStreamSynchronize(ws.meta_stream));
 
     std::vector<int> expert_offsets(NUM_EXPERTS);
     std::vector<int> expert_counts(NUM_EXPERTS);
     for (int i = 0; i < NUM_EXPERTS; i++) {
-        expert_counts[i] = h_expert_counts_[i];
-        expert_offsets[i] = h_expert_offsets_[i];
+        expert_counts[i] = ws.h_expert_counts[i];
+        expert_offsets[i] = ws.h_expert_offsets[i];
     }
 
-    if (expert_parallel_initialized_ && mpi_world_size_ == 1 && num_expert_streams_ > 0) {
-        // Expert-parallel GPU execution via multiple streams (single-rank only)
+    if (mpi_world_size_ == 1 && ws.streams_initialized) {
         for (size_t e = 0; e < NUM_EXPERTS; e++) {
             int count = expert_counts[e];
             if (count == 0) continue;
 
             int offset = expert_offsets[e];
-            cudaStream_t estream = expert_streams_[(int)(e % (size_t)num_expert_streams_)];
+            cudaStream_t estream = ws.expert_streams[(int)(e % ws.expert_streams.size())];
 
             Tensor expert_in_view({(size_t)count, hidden_size},
-                                  sorted_input.data() + offset * hidden_size,
-                                  false);
-
+                                  sorted_input.data() + offset * hidden_size, false);
             Tensor expert_out_view({(size_t)count, hidden_size},
-                                   sorted_output.data() + offset * hidden_size,
-                                   false);
+                                   sorted_output.data() + offset * hidden_size, false);
 
             experts_[e].forward(expert_in_view, expert_out_view, estream, true);
         }
 
-        // Synchronize default stream before scatter
-        for (int s = 0; s < num_expert_streams_; s++) {
-            CHECK_CUDA(cudaEventRecord(expert_done_events_[s], expert_streams_[s]));
-            CHECK_CUDA(cudaStreamWaitEvent(stream, expert_done_events_[s], 0));
+        for (size_t s = 0; s < ws.expert_streams.size(); s++) {
+            CHECK_CUDA(cudaEventRecord(ws.expert_done_events[s], ws.expert_streams[s]));
+            CHECK_CUDA(cudaStreamWaitEvent(stream, ws.expert_done_events[s], 0));
         }
     } else {
-        // Fallback: sequential execution (e.g., tensor-parallel MPI ranks)
+        // Sequential fallback (TP mode)
         for (size_t e = 0; e < NUM_EXPERTS; e++) {
             int count = expert_counts[e];
             if (count == 0) continue;
-
             int offset = expert_offsets[e];
-
-            Tensor expert_in_view({(size_t)count, hidden_size},
-                                  sorted_input.data() + offset * hidden_size,
-                                  false);
-
-            Tensor expert_out_view({(size_t)count, hidden_size},
-                                   sorted_output.data() + offset * hidden_size,
-                                   false);
-
-            // IMPORTANT: skip per-expert Allreduce in TP mode; we'll reduce once after scatter.
+            Tensor expert_in_view({(size_t)count, hidden_size}, sorted_input.data() + offset * hidden_size, false);
+            Tensor expert_out_view({(size_t)count, hidden_size}, sorted_output.data() + offset * hidden_size, false);
             experts_[e].forward(expert_in_view, expert_out_view, stream, false);
         }
     }
     
-    // 5. Scatter (Accumulate)
+    // 9. Scatter
     y = Tensor({batch, seq_len, hidden_size});
     y.zero(); 
     
     scatter_moe_output_kernel<<<blocks, threads, 0, stream>>>(sorted_output.data(), y.data(), 
-                                                   d_map_indices_, d_weights_,
-                                                   total_assignments, hidden_size);
+                                                              ws.d_map_indices, ws.d_weights,
+                                                              total_assignments, hidden_size);
 
-    // Tensor-parallel reduction: do it once on the fixed-size output (batch*seq_len*hidden)
-    // so all ranks call Allreduce with identical counts.
     Tensor y_flat = y.view({num_tokens, hidden_size});
     tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_, stream);
 }
@@ -1068,24 +1042,19 @@ Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
     MPI_Comm_rank(g_tp_comm, &mpi_rank_);
     MPI_Comm_size(g_tp_comm, &mpi_world_size_);
 
-    // KV heads are fewer than Q heads (GQA). When TP degree exceeds NUM_KEY_VALUE_HEADS,
-    // we cannot shard K/V by tp_size without splitting within a head (HEAD_DIM).
-    // For the 4-node setting (tp=16, kv_heads=8), we shard K/V by kv_heads (=8)
-    // and replicate each K/V shard across 2 ranks.
     int kv_world_size = mpi_world_size_;
     int kv_rank = mpi_rank_;
     if (mpi_world_size_ > (int)NUM_KEY_VALUE_HEADS) {
         if (mpi_world_size_ % (int)NUM_KEY_VALUE_HEADS != 0) {
             if (mpi_rank_ == 0) {
-                fprintf(stderr,
-                        "Error: tp_size=%d must be divisible by NUM_KEY_VALUE_HEADS=%zu for KV replication.\n",
+                fprintf(stderr, "Error: tp_size=%d must be divisible by NUM_KEY_VALUE_HEADS=%zu\n",
                         mpi_world_size_, NUM_KEY_VALUE_HEADS);
             }
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
         const int kv_rep = mpi_world_size_ / (int)NUM_KEY_VALUE_HEADS;
         kv_world_size = (int)NUM_KEY_VALUE_HEADS;
-        kv_rank = mpi_rank_ / kv_rep; // maps ranks {0,1}->{0}, {2,3}->{1}, ...
+        kv_rank = mpi_rank_ / kv_rep;
     }
 
     std::stringstream ss_q, ss_k, ss_v, ss_o, ss_q_ln, ss_k_ln;
@@ -1111,15 +1080,8 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
 
-    // Derive local head counts from actual sliced weight shapes.
     size_t local_num_q_heads = (size_t)q_proj_.size(0) / (size_t)HEAD_DIM;
     size_t local_num_kv_heads = (size_t)k_proj_.size(0) / (size_t)HEAD_DIM;
-    if (local_num_q_heads == 0 || local_num_kv_heads == 0) {
-        fprintf(stderr,
-                "Error: invalid local heads (q=%zu, kv=%zu) on rank %d/%d\n",
-                local_num_q_heads, local_num_kv_heads, mpi_rank_, mpi_world_size_);
-        MPI_Abort(MPI_COMM_WORLD, 1);
-    }
     
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
@@ -1164,7 +1126,6 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     float scale = 1.0f / std::sqrt((float)HEAD_DIM);
     Tensor attn_output({batch, local_num_q_heads, seq_len, HEAD_DIM});
     
-    // Batched attention: all batch*heads computed in parallel
     int batch_heads = batch * local_num_q_heads;
     launch_batched_attention(q, k_repeated, v_repeated, attn_output, scale, 
                              batch_heads, seq_len, HEAD_DIM, stream);
@@ -1176,7 +1137,6 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     Tensor output_flat({batch * seq_len, hidden_size});
     tensor_ops::matmul_transposed(attn_flat, o_proj_, output_flat, stream);
     
-    // Wait for stream before allreduce (handled inside tensor_allreduce_sum)
     tensor_allreduce_sum(output_flat, mpi_rank_, mpi_world_size_, stream);
     
     output_flat.reshape({batch, seq_len, hidden_size});
