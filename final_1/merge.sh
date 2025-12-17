@@ -47,5 +47,46 @@ else
     echo "Warning: $RUN_SH 파일이 존재하지 않습니다. 건너뜁니다."
 fi
 
+
+# 같은 디렉토리에 있는 run.sh 파일 추가
+RUN_SH="note.txt"
+if [ -f "$RUN_SH" ]; then
+    echo "Processing: $RUN_SH"
+    
+    # 결과 파일에 구분선과 파일명 기록
+    echo "======================================================================" >> "$OUTPUT_FILE"
+    echo "File Path: $RUN_SH" >> "$OUTPUT_FILE"
+    echo "======================================================================" >> "$OUTPUT_FILE"
+    echo "" >> "$OUTPUT_FILE"
+    
+    # run.sh 파일 내용을 결과 파일에 추가
+    cat "$RUN_SH" >> "$OUTPUT_FILE"
+    
+    # 파일 간 구분을 위해 줄바꿈 추가
+    echo -e "\n\n" >> "$OUTPUT_FILE"
+else
+    echo "Warning: $RUN_SH 파일이 존재하지 않습니다. 건너뜁니다."
+fi
+
+# 같은 디렉토리에 있는 run.sh 파일 추가
+RUN_SH="Makefile"
+if [ -f "$RUN_SH" ]; then
+    echo "Processing: $RUN_SH"
+    
+    # 결과 파일에 구분선과 파일명 기록
+    echo "======================================================================" >> "$OUTPUT_FILE"
+    echo "File Path: $RUN_SH" >> "$OUTPUT_FILE"
+    echo "======================================================================" >> "$OUTPUT_FILE"
+    echo "" >> "$OUTPUT_FILE"
+    
+    # run.sh 파일 내용을 결과 파일에 추가
+    cat "$RUN_SH" >> "$OUTPUT_FILE"
+    
+    # 파일 간 구분을 위해 줄바꿈 추가
+    echo -e "\n\n" >> "$OUTPUT_FILE"
+else
+    echo "Warning: $RUN_SH 파일이 존재하지 않습니다. 건너뜁니다."
+fi
+
 echo "----------------------------------------------------------------------"
 echo "완료되었습니다! 모든 파일이 '$OUTPUT_FILE'에 저장되었습니다."

@@ -32,3 +32,6 @@ Thumbs.db
 build/
 dist/
 *.egg-info/
+
+
+merged_project.txt
