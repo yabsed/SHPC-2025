@@ -14,6 +14,7 @@
 #include <cmath>
 #include <vector>
 #include <unordered_map>
+#include <sched.h>
 
 extern MPI_Comm g_pp_comm;
 
@@ -1376,11 +1377,124 @@ void LFM2Model::forward_batch_pipelined(const int* input_ids_device,
     std::vector<MPI_Request> req_recv_logits(DEPTH, MPI_REQUEST_NULL);
     std::vector<MPI_Request> req_send_logits(DEPTH, MPI_REQUEST_NULL);
 
+    // Per-slot CUDA events to decouple GPU copies from MPI progression.
+    // This avoids CPU-blocking cudaStreamSynchronize() and enables real overlap.
+    std::vector<cudaEvent_t> evt_act_h2d_done(DEPTH, nullptr);
+    std::vector<cudaEvent_t> evt_logits_h2d_done(DEPTH, nullptr);
+    std::vector<cudaEvent_t> evt_act_d2h_done(DEPTH, nullptr);
+    std::vector<cudaEvent_t> evt_logits_d2h_done(DEPTH, nullptr);
+
+    auto create_events = [](std::vector<cudaEvent_t>& evts) {
+        for (size_t i = 0; i < evts.size(); ++i) {
+            CHECK_CUDA(cudaEventCreateWithFlags(&evts[i], cudaEventDisableTiming));
+        }
+    };
+    auto destroy_events = [](std::vector<cudaEvent_t>& evts) {
+        for (cudaEvent_t& e : evts) {
+            if (e) CHECK_CUDA(cudaEventDestroy(e));
+            e = nullptr;
+        }
+    };
+
+    // Deferred operations (single-threaded progress engine).
+    std::vector<char> act_send_pending(DEPTH, 0);
+    std::vector<int> act_send_count(DEPTH, 0);
+    std::vector<char> logits_send_pending(DEPTH, 0);
+    std::vector<int> logits_send_count(DEPTH, 0);
+
+    std::vector<char> act_repost_pending(DEPTH, 0);
+    std::vector<size_t> act_repost_mb(DEPTH, 0);
+    std::vector<char> logits_repost_pending(DEPTH, 0);
+    std::vector<size_t> logits_repost_mb(DEPTH, 0);
+
     auto wait_req = [](MPI_Request& r) {
         if (r != MPI_REQUEST_NULL) {
             MPI_Wait(&r, MPI_STATUS_IGNORE);
             r = MPI_REQUEST_NULL;
         }
+    };
+
+    create_events(evt_act_h2d_done);
+    create_events(evt_logits_h2d_done);
+    create_events(evt_act_d2h_done);
+    create_events(evt_logits_d2h_done);
+
+    auto progress_comm = [&]() {
+        // Post pending activation sends once D2H completes.
+        if (!is_last_stage) {
+            for (int s = 0; s < DEPTH; ++s) {
+                if (!act_send_pending[s]) continue;
+                cudaError_t st = cudaEventQuery(evt_act_d2h_done[s]);
+                if (st == cudaSuccess) {
+                    MPI_Isend(h_act_out[s], act_send_count[s], MPI_FLOAT, pp_rank_ + 1, TAG_ACT, g_pp_comm, &req_send_act[s]);
+                    act_send_pending[s] = 0;
+                } else if (st != cudaErrorNotReady) {
+                    CHECK_CUDA(st);
+                }
+            }
+        }
+
+        // Post pending logits sends once D2H completes.
+        if (is_last_stage) {
+            for (int s = 0; s < DEPTH; ++s) {
+                if (!logits_send_pending[s]) continue;
+                cudaError_t st = cudaEventQuery(evt_logits_d2h_done[s]);
+                if (st == cudaSuccess) {
+                    MPI_Isend(h_logits_out[s], logits_send_count[s], MPI_FLOAT, 0, TAG_LOGITS, g_pp_comm, &req_send_logits[s]);
+                    logits_send_pending[s] = 0;
+                } else if (st != cudaErrorNotReady) {
+                    CHECK_CUDA(st);
+                }
+            }
+        }
+
+        // Re-post pending activation receives once the previous H2D has consumed the host buffer.
+        if (!is_first_stage) {
+            for (int s = 0; s < DEPTH; ++s) {
+                if (!act_repost_pending[s]) continue;
+                cudaError_t st = cudaEventQuery(evt_act_h2d_done[s]);
+                if (st == cudaSuccess) {
+                    const size_t mb_idx = act_repost_mb[s];
+                    if (mb_idx < num_micro) {
+                        MPI_Irecv(h_act_in[s], act_count[mb_idx], MPI_FLOAT, pp_rank_ - 1, TAG_ACT, g_pp_comm, &req_recv_act[s]);
+                    }
+                    act_repost_pending[s] = 0;
+                } else if (st != cudaErrorNotReady) {
+                    CHECK_CUDA(st);
+                }
+            }
+        }
+
+        // Re-post pending logits receives on stage 0 once the previous H2D has consumed the host buffer.
+        if (is_first_stage) {
+            for (int s = 0; s < DEPTH; ++s) {
+                if (!logits_repost_pending[s]) continue;
+                cudaError_t st = cudaEventQuery(evt_logits_h2d_done[s]);
+                if (st == cudaSuccess) {
+                    const size_t mb_idx = logits_repost_mb[s];
+                    if (mb_idx < num_micro) {
+                        MPI_Irecv(h_logits_in[s], logits_count[mb_idx], MPI_FLOAT, pp_size_ - 1, TAG_LOGITS, g_pp_comm, &req_recv_logits[s]);
+                    }
+                    logits_repost_pending[s] = 0;
+                } else if (st != cudaErrorNotReady) {
+                    CHECK_CUDA(st);
+                }
+            }
+        }
+    };
+
+    // Wait for an MPI request while still progressing deferred CUDA-event gated MPI ops.
+    // This prevents a deadlock where a stage blocks in MPI_Wait before it has a chance
+    // to post pending Isend/Irecv operations for other in-flight microbatches.
+    auto wait_req_progress = [&](MPI_Request& r) {
+        if (r == MPI_REQUEST_NULL) return;
+        int done = 0;
+        while (!done) {
+            progress_comm();
+            MPI_Test(&r, &done, MPI_STATUS_IGNORE);
+            if (!done) sched_yield();
+        }
+        r = MPI_REQUEST_NULL;
     };
 
     // Stage 0 allocates the full output logits tensor and receives logits microbatches into it.
@@ -1407,11 +1521,14 @@ void LFM2Model::forward_batch_pipelined(const int* input_ids_device,
         const int cur_b = mb_bsz[mb];
         const size_t b0 = mb * micro_batch;
 
+        // Opportunistically progress deferred MPI ops (no CPU blocking).
+        progress_comm();
+
         // If we're about to reuse a slot for receives, make sure the previous recv is done and committed.
         if (is_first_stage && mb >= (size_t)DEPTH) {
             // Consume logits recv for the microbatch DEPTH steps behind (same slot).
             const size_t done_mb = mb - DEPTH;
-            wait_req(req_recv_logits[slot]);
+            wait_req_progress(req_recv_logits[slot]);
             const size_t out_off = done_mb * micro_batch;
             CHECK_CUDA(cudaMemcpyAsync(logits.data() + out_off * VOCAB_SIZE,
                                        h_logits_in[slot],
@@ -1420,13 +1537,12 @@ void LFM2Model::forward_batch_pipelined(const int* input_ids_device,
                                        stream));
 
             // IMPORTANT: do not reuse h_logits_in[slot] for the next MPI_Irecv until the H2D copy
-            // has consumed the host buffer.
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-
-            // Post next logits receive into this slot if exists.
+            // has consumed the host buffer. Record an event and defer the repost.
+            CHECK_CUDA(cudaEventRecord(evt_logits_h2d_done[slot], stream));
             const size_t next_mb = mb;
             if (next_mb < num_micro) {
-                MPI_Irecv(h_logits_in[slot], logits_count[next_mb], MPI_FLOAT, pp_size_ - 1, TAG_LOGITS, g_pp_comm, &req_recv_logits[slot]);
+                logits_repost_pending[slot] = 1;
+                logits_repost_mb[slot] = next_mb;
             }
         }
 
@@ -1441,18 +1557,25 @@ void LFM2Model::forward_batch_pipelined(const int* input_ids_device,
             CHECK_CUDA(cudaGetLastError());
         } else {
             // Wait for the activation recv of this microbatch.
-            wait_req(req_recv_act[slot]);
+            if (req_recv_act[slot] == MPI_REQUEST_NULL && act_repost_pending[slot] && act_repost_mb[slot] == mb) {
+                // We reached the reuse point before H2D consumption finished; force completion.
+                CHECK_CUDA(cudaEventSynchronize(evt_act_h2d_done[slot]));
+                MPI_Irecv(h_act_in[slot], act_count[mb], MPI_FLOAT, pp_rank_ - 1, TAG_ACT, g_pp_comm, &req_recv_act[slot]);
+                act_repost_pending[slot] = 0;
+            }
+            wait_req_progress(req_recv_act[slot]);
             CHECK_CUDA(cudaMemcpyAsync(hidden_states.data(),
                                        h_act_in[slot],
                                        (size_t)act_count[mb] * sizeof(float),
                                        cudaMemcpyHostToDevice,
                                        stream));
-            CHECK_CUDA(cudaStreamSynchronize(stream));
 
-            // Post the next activation recv into this slot.
+            // Defer reposting the next activation recv until the H2D copy has consumed the host buffer.
+            CHECK_CUDA(cudaEventRecord(evt_act_h2d_done[slot], stream));
             const size_t next_mb = mb + DEPTH;
             if (next_mb < num_micro) {
-                MPI_Irecv(h_act_in[slot], act_count[next_mb], MPI_FLOAT, pp_rank_ - 1, TAG_ACT, g_pp_comm, &req_recv_act[slot]);
+                act_repost_pending[slot] = 1;
+                act_repost_mb[slot] = next_mb;
             }
         }
 
@@ -1464,15 +1587,24 @@ void LFM2Model::forward_batch_pipelined(const int* input_ids_device,
         }
 
         if (!is_last_stage) {
-            // Ensure we don't overwrite an in-flight send buffer.
-            wait_req(req_send_act[slot]);
+            // Ensure we don't overwrite an in-flight or pending send buffer.
+            progress_comm();
+            if (act_send_pending[slot]) {
+                CHECK_CUDA(cudaEventSynchronize(evt_act_d2h_done[slot]));
+                MPI_Isend(h_act_out[slot], act_send_count[slot], MPI_FLOAT, pp_rank_ + 1, TAG_ACT, g_pp_comm, &req_send_act[slot]);
+                act_send_pending[slot] = 0;
+            }
+            wait_req_progress(req_send_act[slot]);
             CHECK_CUDA(cudaMemcpyAsync(h_act_out[slot],
                                        hidden_states.data(),
                                        (size_t)act_count[mb] * sizeof(float),
                                        cudaMemcpyDeviceToHost,
                                        stream));
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-            MPI_Isend(h_act_out[slot], act_count[mb], MPI_FLOAT, pp_rank_ + 1, TAG_ACT, g_pp_comm, &req_send_act[slot]);
+
+            // Defer MPI_Isend until the D2H copy completes.
+            CHECK_CUDA(cudaEventRecord(evt_act_d2h_done[slot], stream));
+            act_send_pending[slot] = 1;
+            act_send_count[slot] = act_count[mb];
         } else {
             // Last stage produces logits for this microbatch and sends them to stage 0.
             Tensor normed_output({(size_t)cur_b, seq_len, HIDDEN_SIZE});
@@ -1486,14 +1618,32 @@ void LFM2Model::forward_batch_pipelined(const int* input_ids_device,
             Tensor local_logits({(size_t)cur_b, VOCAB_SIZE});
             tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, local_logits, stream);
 
-            wait_req(req_send_logits[slot]);
+            wait_req_progress(req_send_logits[slot]);
             CHECK_CUDA(cudaMemcpyAsync(h_logits_out[slot],
                                        local_logits.data(),
                                        (size_t)logits_count[mb] * sizeof(float),
                                        cudaMemcpyDeviceToHost,
                                        stream));
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-            MPI_Isend(h_logits_out[slot], logits_count[mb], MPI_FLOAT, 0, TAG_LOGITS, g_pp_comm, &req_send_logits[slot]);
+
+            // Defer MPI_Isend until the D2H copy completes.
+            CHECK_CUDA(cudaEventRecord(evt_logits_d2h_done[slot], stream));
+            logits_send_pending[slot] = 1;
+            logits_send_count[slot] = logits_count[mb];
+        }
+    }
+
+    // Make sure all deferred sends are posted before draining/waiting.
+    progress_comm();
+    for (int s = 0; s < DEPTH; ++s) {
+        if (!is_last_stage && act_send_pending[s]) {
+            CHECK_CUDA(cudaEventSynchronize(evt_act_d2h_done[s]));
+            MPI_Isend(h_act_out[s], act_send_count[s], MPI_FLOAT, pp_rank_ + 1, TAG_ACT, g_pp_comm, &req_send_act[s]);
+            act_send_pending[s] = 0;
+        }
+        if (is_last_stage && logits_send_pending[s]) {
+            CHECK_CUDA(cudaEventSynchronize(evt_logits_d2h_done[s]));
+            MPI_Isend(h_logits_out[s], logits_send_count[s], MPI_FLOAT, 0, TAG_LOGITS, g_pp_comm, &req_send_logits[s]);
+            logits_send_pending[s] = 0;
         }
     }
 
@@ -1502,7 +1652,13 @@ void LFM2Model::forward_batch_pipelined(const int* input_ids_device,
         const size_t start_mb = (num_micro >= (size_t)DEPTH) ? (num_micro - DEPTH) : 0;
         for (size_t mb = start_mb; mb < num_micro; ++mb) {
             const int slot = (int)(mb % DEPTH);
-            wait_req(req_recv_logits[slot]);
+            if (req_recv_logits[slot] == MPI_REQUEST_NULL && logits_repost_pending[slot] && logits_repost_mb[slot] == mb) {
+                // Force repost if we reached the reuse point early.
+                CHECK_CUDA(cudaEventSynchronize(evt_logits_h2d_done[slot]));
+                MPI_Irecv(h_logits_in[slot], logits_count[mb], MPI_FLOAT, pp_size_ - 1, TAG_LOGITS, g_pp_comm, &req_recv_logits[slot]);
+                logits_repost_pending[slot] = 0;
+            }
+            wait_req_progress(req_recv_logits[slot]);
             const size_t out_off = mb * micro_batch;
             CHECK_CUDA(cudaMemcpyAsync(logits.data() + out_off * VOCAB_SIZE,
                                        h_logits_in[slot],
@@ -1531,4 +1687,9 @@ void LFM2Model::forward_batch_pipelined(const int* input_ids_device,
     free_slots(h_act_out);
     free_slots(h_logits_in);
     free_slots(h_logits_out);
+
+    destroy_events(evt_act_h2d_done);
+    destroy_events(evt_logits_h2d_done);
+    destroy_events(evt_act_d2h_done);
+    destroy_events(evt_logits_d2h_done);
 }
