@@ -2,8 +2,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <fstream>
-#include <iostream>
-#include <algorithm>
 #include <numeric>
 #include <vector>
 #include <cuda_runtime.h> // CUDA Runtime Header 추가

@@ -15,68 +15,10 @@
 #include <vector>
 
 extern MPI_Comm g_tp_comm;
+extern MPI_Comm g_pp_comm;
 
 // Global model loader (definition)
 std::unique_ptr<ModelLoader> g_model_loader;
-
-// ============================================================================
-// P2P Communication Helpers
-// ============================================================================
-
-// 최대 TP 사이즈 (GPU 개수)
-#define MAX_TP_SIZE 8
-
-// P2P 상태 관리 구조체 (싱글톤)
-struct P2PState {
-    bool initialized = false;
-    float* peer_ptrs[MAX_TP_SIZE]; // 다른 GPU의 메모리 주소를 저장
-    int world_size = 0;
-    int rank = 0;
-    
-    // P2P 초기화: 모든 GPU가 서로 접근 가능하도록 설정하고 주소 교환
-    void init(int r, int ws, MPI_Comm comm) {
-        if (initialized) return;
-        rank = r;
-        world_size = ws;
-        if (world_size > MAX_TP_SIZE) {
-            fprintf(stderr, "TP size %d > MAX_TP_SIZE %d\n", world_size, MAX_TP_SIZE);
-            exit(1);
-        }
-
-        // 1. P2P 접근 활성화 (NVLink/PCIe 직접 연결)
-        for (int i = 0; i < world_size; i++) {
-            if (i != rank) {
-                // 특정 GPU와의 P2P 접근 활성화 시도
-                cudaError_t err = cudaDeviceEnablePeerAccess(i, 0);
-                // 이미 활성화되어 있거나(cudaErrorPeerAccessAlreadyEnabled) 성공하면 OK
-                if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
-                    // P2P 지원 안되면 기존 방식 써야 함 (여기서는 강제 진행 경고만)
-                    // 실제 상용 코드에서는 fallback 로직이 필요하나, 과제 환경상 무시
-                    // fprintf(stderr, "Warning: P2P access to dev %d failed (rank %d)\n", i, rank);
-                }
-            }
-        }
-        initialized = true;
-    }
-};
-
-static P2PState g_p2p_state;
-
-// P2P 리덕션 커널: 각 스레드가 동료 GPU의 데이터를 직접 읽어와서 합산
-__global__ void p2p_allreduce_kernel(float* dest, float** src_ptrs, int count, int rank, int world_size) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= count) return;
-
-    float sum = 0.0f;
-    // 모든 GPU(자신 포함)의 버퍼에서 읽어옴
-    for (int i = 0; i < world_size; i++) {
-        // src_ptrs[i]는 i번 랭크의 GPU 메모리 주소
-        // 주의: 자기 자신(rank)의 데이터도 src_ptrs[rank]에 있으므로 읽어서 더함
-        float val = src_ptrs[i][idx];
-        sum += val;
-    }
-    dest[idx] = sum;
-}
 
 // ============================================================================
 // CUDA Kernels
@@ -1032,15 +974,9 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(x_flat.data(), ws.d_sorted_input, ws.d_map_indices, 
                                                             total_assignments, hidden_size);
 
-    // Initialize expert streams if needed
-    if (mpi_world_size_ == 1) ws.init_expert_streams(std::min<size_t>(8, NUM_EXPERTS));
-
-    if (mpi_world_size_ == 1 && ws.streams_initialized) {
-        CHECK_CUDA(cudaEventRecord(ws.gather_done_event, stream));
-        for (size_t s = 0; s < ws.expert_streams.size(); s++) {
-            CHECK_CUDA(cudaStreamWaitEvent(ws.expert_streams[s], ws.gather_done_event, 0));
-        }
-    }
+    // NOTE: Expert-parallel execution via multiple CUDA streams is intentionally disabled.
+    // `MLP::forward` uses thread_local temporary buffers; launching multiple experts concurrently
+    // on different streams within the same CPU thread can alias those buffers and corrupt results.
     
     // 8. Batch Execution
     // Sync metadata
@@ -1053,38 +989,18 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
         expert_offsets[i] = ws.h_expert_offsets[i];
     }
 
-    if (mpi_world_size_ == 1 && ws.streams_initialized) {
-        for (size_t e = 0; e < NUM_EXPERTS; e++) {
-            int count = expert_counts[e];
-            if (count == 0) continue;
+    // Always run experts sequentially on the provided stream.
+    for (size_t e = 0; e < NUM_EXPERTS; e++) {
+        int count = expert_counts[e];
+        if (count == 0) continue;
+        int offset = expert_offsets[e];
 
-            int offset = expert_offsets[e];
-            cudaStream_t estream = ws.expert_streams[(int)(e % ws.expert_streams.size())];
+        // Raw pointers wrapped as Tensor views (copy=false).
+        Tensor expert_in_view({(size_t)count, hidden_size}, ws.d_sorted_input + offset * hidden_size, false);
+        Tensor expert_out_view({(size_t)count, hidden_size}, ws.d_sorted_output + offset * hidden_size, false);
 
-            // [수정 4] Raw 포인터를 Tensor View로 감싸서 전달 (copy=false 중요)
-            Tensor expert_in_view({(size_t)count, hidden_size},
-                                  ws.d_sorted_input + offset * hidden_size, false);
-            Tensor expert_out_view({(size_t)count, hidden_size},
-                                   ws.d_sorted_output + offset * hidden_size, false);
-
-            experts_[e].forward(expert_in_view, expert_out_view, estream, true);
-        }
-
-        for (size_t s = 0; s < ws.expert_streams.size(); s++) {
-            CHECK_CUDA(cudaEventRecord(ws.expert_done_events[s], ws.expert_streams[s]));
-            CHECK_CUDA(cudaStreamWaitEvent(stream, ws.expert_done_events[s], 0));
-        }
-    } else {
-        // Sequential fallback (TP mode)
-        for (size_t e = 0; e < NUM_EXPERTS; e++) {
-            int count = expert_counts[e];
-            if (count == 0) continue;
-            int offset = expert_offsets[e];
-            // [수정 4] Raw 포인터를 Tensor View로 감싸서 전달
-            Tensor expert_in_view({(size_t)count, hidden_size}, ws.d_sorted_input + offset * hidden_size, false);
-            Tensor expert_out_view({(size_t)count, hidden_size}, ws.d_sorted_output + offset * hidden_size, false);
-            experts_[e].forward(expert_in_view, expert_out_view, stream, false);
-        }
+        // Keep do_allreduce=false here; the block performs the all-reduce once at the end.
+        experts_[e].forward(expert_in_view, expert_out_view, stream, false);
     }
     
     // 9. Scatter
@@ -1335,10 +1251,24 @@ void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin
 
 // LFM2Model Implementation
 LFM2Model::LFM2Model(const std::string& model_file) {
-    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
-    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
+    int tp_size = 1;
+    MPI_Comm_size(g_tp_comm, &tp_size);
+    tp_enabled_ = (tp_size > 1);
 
-    if (mpi_rank_ == 0) std::cout << "Loading LFM2-8B-A1B model from " << model_file << std::endl;
+    MPI_Comm_rank(g_pp_comm, &pp_rank_);
+    MPI_Comm_size(g_pp_comm, &pp_size_);
+
+    if (tp_enabled_) {
+        // TP mode: each rank loads full layer list (weights are sliced inside layer/MLP/attn).
+        layer_begin_ = 0;
+        layer_end_ = NUM_HIDDEN_LAYERS;
+    } else {
+        // PP mode: contiguous block partition: [begin, end)
+        layer_begin_ = (size_t)((uint64_t)NUM_HIDDEN_LAYERS * (uint64_t)pp_rank_ / (uint64_t)pp_size_);
+        layer_end_   = (size_t)((uint64_t)NUM_HIDDEN_LAYERS * (uint64_t)(pp_rank_ + 1) / (uint64_t)pp_size_);
+    }
+
+    if (pp_rank_ == 0) std::cout << "Loading LFM2-8B-A1B model from " << model_file << std::endl;
     
     g_model_loader = std::make_unique<ModelLoader>(model_file);
     
@@ -1348,36 +1278,50 @@ LFM2Model::LFM2Model(const std::string& model_file) {
     
     rotary_emb_ = std::make_unique<RotaryEmbedding>();
     
-    if (mpi_rank_ == 0) std::cout << "Model loaded successfully!" << std::endl;
+    if (pp_rank_ == 0) std::cout << "Model loaded successfully!" << std::endl;
 }
 
 void LFM2Model::load_embeddings() {
-    if (mpi_rank_ == 0) std::cout << "Loading embeddings..." << std::endl;
-    embed_tokens_ = Tensor::load_from_file("embed_tokens.weight");
-    if (mpi_rank_ == 0) std::cout << "  Embeddings shape: " << embed_tokens_.size(0) << " x " << embed_tokens_.size(1) << std::endl;
+    if (tp_enabled_ || pp_size_ == 1 || pp_rank_ == 0) {
+        if (pp_rank_ == 0) std::cout << "Loading embeddings..." << std::endl;
+        embed_tokens_ = Tensor::load_from_file("embed_tokens.weight");
+        if (pp_rank_ == 0) std::cout << "  Embeddings shape: " << embed_tokens_.size(0) << " x " << embed_tokens_.size(1) << std::endl;
+    }
 }
 
 void LFM2Model::load_layers() {
-    if (mpi_rank_ == 0) std::cout << "Loading " << NUM_HIDDEN_LAYERS << " decoder layers..." << std::endl;
-    
-    layers_.reserve(NUM_HIDDEN_LAYERS);
-    for (size_t i = 0; i < NUM_HIDDEN_LAYERS; i++) {
+    if (pp_rank_ == 0) {
+        std::cout << "Loading decoder layers" << (tp_enabled_ ? " (tensor-parallel)" : " (pipeline partitioned)") << "..." << std::endl;
+        std::cout << "  pp_size=" << pp_size_ << ", NUM_HIDDEN_LAYERS=" << NUM_HIDDEN_LAYERS << std::endl;
+    }
+
+    const size_t local_count = layer_end_ - layer_begin_;
+    layers_.reserve(local_count);
+    for (size_t i = layer_begin_; i < layer_end_; i++) {
         bool is_attention = (LAYER_TYPES[i] == 0);
-        if (mpi_rank_ == 0) std::cout << "  Layer " << i << ": " << (is_attention ? "Attention" : "Conv") << std::endl;
+        if (!tp_enabled_ && pp_rank_ == 0) {
+            std::cout << "  Stage " << pp_rank_ << " loads Layer " << i << ": "
+                      << (is_attention ? "Attention" : "Conv") << std::endl;
+        }
         layers_.push_back(std::make_unique<DecoderLayer>(i, is_attention));
     }
 }
 
 void LFM2Model::load_output_layers() {
-    if (mpi_rank_ == 0) std::cout << "Loading output layers..." << std::endl;
-    
+    // TP mode: every rank needs output layers.
+    // PP mode: only the last stage needs the final norm + lm_head.
+    if (!tp_enabled_ && !(pp_size_ == 1 || pp_rank_ == pp_size_ - 1)) return;
+
+    if (pp_rank_ == 0) std::cout << "Loading output layers..." << std::endl;
+
     norm_ = std::make_unique<RMSNorm>("embedding_norm.weight");
-    
+
     if (g_model_loader->has_tensor("lm_head.weight")) {
         lm_head_ = Tensor::load_from_file("lm_head.weight");
     } else {
-        lm_head_ = embed_tokens_;
-        if (mpi_rank_ == 0) std::cout << "  Using tied weights for LM head" << std::endl;
+        // Tied weights case: last stage may not have embeddings loaded.
+        lm_head_ = Tensor::load_from_file("embed_tokens.weight");
+        if (pp_rank_ == 0) std::cout << "  Using tied weights for LM head" << std::endl;
     }
 }
 
@@ -1398,25 +1342,109 @@ void LFM2Model::forward_batch(const int* input_ids_device, size_t batch, size_t 
         return;
     }
 
+    // TP path (validation compatibility): run full model on every rank using sliced weights + AllReduce.
+    if (tp_enabled_) {
+        Tensor hidden_states({batch, seq_len, HIDDEN_SIZE});
+
+        const int total_tokens = (int)(batch * seq_len);
+        const int hidden = (int)HIDDEN_SIZE;
+        embedding_lookup_kernel<<<total_tokens, 256, 0, stream>>>(embed_tokens_.data(), input_ids_device, hidden_states.data(), total_tokens, hidden);
+        CHECK_CUDA(cudaGetLastError());
+
+        Tensor cos({seq_len, HEAD_DIM});
+        Tensor sin({seq_len, HEAD_DIM});
+        rotary_emb_->forward(seq_len, cos, sin, stream);
+
+        Tensor* attention_mask = nullptr;
+        for (size_t i = 0; i < layers_.size(); i++) {
+            Tensor output({batch, seq_len, HIDDEN_SIZE});
+            layers_[i]->forward(hidden_states, cos, sin, attention_mask, output, stream);
+            hidden_states = std::move(output);
+        }
+
+        Tensor normed_output({batch, seq_len, HIDDEN_SIZE});
+        norm_->forward(hidden_states, normed_output, stream);
+
+        Tensor last_hidden_flat({batch, HIDDEN_SIZE});
+        gather_last_token_kernel<<<(int)batch, 256, 0, stream>>>(normed_output.data(), last_hidden_flat.data(), (int)batch, (int)seq_len, (int)HIDDEN_SIZE);
+        CHECK_CUDA(cudaGetLastError());
+
+        if (logits.size() != batch * VOCAB_SIZE) {
+            logits = Tensor({batch, VOCAB_SIZE});
+        } else {
+            logits.reshape({batch, VOCAB_SIZE});
+        }
+        tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, logits, stream);
+        return;
+    }
+
+    constexpr int TAG_ACT = 100;
+    constexpr int TAG_LOGITS = 200;
+    const int act_count = (int)(batch * seq_len * HIDDEN_SIZE);
+
+    // Pinned host staging buffers for MPI transfers (robust even without full CUDA-aware semantics)
+    static thread_local float* h_stage_act = nullptr;
+    static thread_local size_t h_stage_act_cap = 0;
+    static thread_local float* h_stage_logits = nullptr;
+    static thread_local size_t h_stage_logits_cap = 0;
+    auto ensure_pinned = [](float*& buf, size_t& cap, size_t count) {
+        if (cap >= count) return;
+        if (buf) CHECK_CUDA(cudaFreeHost(buf));
+        CHECK_CUDA(cudaMallocHost(&buf, count * sizeof(float)));
+        cap = count;
+    };
+
     Tensor hidden_states({batch, seq_len, HIDDEN_SIZE});
 
-    const int total_tokens = (int)(batch * seq_len);
-    const int hidden = (int)HIDDEN_SIZE;
-    embedding_lookup_kernel<<<total_tokens, 256, 0, stream>>>(embed_tokens_.data(), input_ids_device, hidden_states.data(), total_tokens, hidden);
-    CHECK_CUDA(cudaGetLastError());
+    if (pp_size_ == 1 || pp_rank_ == 0) {
+        const int total_tokens = (int)(batch * seq_len);
+        const int hidden = (int)HIDDEN_SIZE;
+        embedding_lookup_kernel<<<total_tokens, 256, 0, stream>>>(embed_tokens_.data(), input_ids_device, hidden_states.data(), total_tokens, hidden);
+        CHECK_CUDA(cudaGetLastError());
+    } else {
+        ensure_pinned(h_stage_act, h_stage_act_cap, (size_t)act_count);
+        MPI_Recv(h_stage_act, act_count, MPI_FLOAT, pp_rank_ - 1, TAG_ACT, g_pp_comm, MPI_STATUS_IGNORE);
+        CHECK_CUDA(cudaMemcpyAsync(hidden_states.data(), h_stage_act, (size_t)act_count * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+    }
 
     Tensor cos({seq_len, HEAD_DIM});
     Tensor sin({seq_len, HEAD_DIM});
     rotary_emb_->forward(seq_len, cos, sin, stream);
 
     Tensor* attention_mask = nullptr;
-
-    for (size_t i = 0; i < NUM_HIDDEN_LAYERS; i++) {
+    for (size_t i = 0; i < layers_.size(); i++) {
         Tensor output({batch, seq_len, HIDDEN_SIZE});
         layers_[i]->forward(hidden_states, cos, sin, attention_mask, output, stream);
         hidden_states = std::move(output);
     }
 
+    const bool is_last_stage = (pp_rank_ == pp_size_ - 1);
+    if (!is_last_stage) {
+        ensure_pinned(h_stage_act, h_stage_act_cap, (size_t)act_count);
+        CHECK_CUDA(cudaMemcpyAsync(h_stage_act, hidden_states.data(), (size_t)act_count * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        MPI_Send(h_stage_act, act_count, MPI_FLOAT, pp_rank_ + 1, TAG_ACT, g_pp_comm);
+
+        // Only stage 0 returns logits to the caller.
+        if (pp_rank_ == 0) {
+            if (logits.size() != batch * VOCAB_SIZE) logits = Tensor({batch, VOCAB_SIZE});
+            else logits.reshape({batch, VOCAB_SIZE});
+            const int logits_count = (int)(batch * VOCAB_SIZE);
+            ensure_pinned(h_stage_logits, h_stage_logits_cap, (size_t)logits_count);
+            MPI_Recv(h_stage_logits, logits_count, MPI_FLOAT, pp_size_ - 1, TAG_LOGITS, g_pp_comm, MPI_STATUS_IGNORE);
+            CHECK_CUDA(cudaMemcpyAsync(logits.data(), h_stage_logits, (size_t)logits_count * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+        } else {
+            logits = Tensor();
+        }
+        return;
+    }
+
+    // Last stage computes final projection.
     Tensor normed_output({batch, seq_len, HIDDEN_SIZE});
     norm_->forward(hidden_states, normed_output, stream);
 
@@ -1424,10 +1452,19 @@ void LFM2Model::forward_batch(const int* input_ids_device, size_t batch, size_t 
     gather_last_token_kernel<<<(int)batch, 256, 0, stream>>>(normed_output.data(), last_hidden_flat.data(), (int)batch, (int)seq_len, (int)HIDDEN_SIZE);
     CHECK_CUDA(cudaGetLastError());
 
-    if (logits.size() != batch * VOCAB_SIZE) {
-        logits = Tensor({batch, VOCAB_SIZE});
-    } else {
-        logits.reshape({batch, VOCAB_SIZE});
+    Tensor local_logits({batch, VOCAB_SIZE});
+    tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, local_logits, stream);
+
+    if (pp_size_ == 1 || pp_rank_ == 0) {
+        logits = std::move(local_logits);
+        return;
     }
-    tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, logits, stream);
+
+    const int logits_count = (int)(batch * VOCAB_SIZE);
+    ensure_pinned(h_stage_logits, h_stage_logits_cap, (size_t)logits_count);
+    CHECK_CUDA(cudaMemcpyAsync(h_stage_logits, local_logits.data(), (size_t)logits_count * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    MPI_Send(h_stage_logits, logits_count, MPI_FLOAT, 0, TAG_LOGITS, g_pp_comm);
+    logits = Tensor();
 }

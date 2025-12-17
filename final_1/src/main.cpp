@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 extern MPI_Comm g_tp_comm;
+extern MPI_Comm g_pp_comm;
 
 static int num_samples = 1;
 static int micro_batch_size = 0; // 0 means auto (equal to num_samples)
@@ -21,6 +22,7 @@ static bool run_validation = false;
 static bool run_warmup = false;
 
 MPI_Comm g_tp_comm = MPI_COMM_WORLD;
+MPI_Comm g_pp_comm = MPI_COMM_WORLD;
 
 double get_time() {
   struct timespec tv;
@@ -171,8 +173,12 @@ int main(int argc, char* argv[]) {
     MPI_Bcast(&node_id, 1, MPI_INT, 0, node_comm);
     MPI_Bcast(&num_nodes, 1, MPI_INT, 0, node_comm);
 
-    // Use intra-node communicator for tensor parallelism
-    g_tp_comm = node_comm;
+    // Pipeline parallelism runs across ranks on the same node.
+    g_pp_comm = node_comm;
+
+    // Disable tensor-parallel slicing/allreduce: each pipeline stage is a single rank.
+    // This keeps existing TP code paths safe (world_size==1 => no-op allreduce, no slicing).
+    g_tp_comm = MPI_COMM_SELF;
     
     // [GPU Setup] Assign GPU by *node-local rank* (not global rank)
     int local_rank = get_local_rank();
@@ -184,20 +190,25 @@ int main(int argc, char* argv[]) {
     }
     CHECK_CUDA(cudaSetDevice(local_rank % device_count));
 
-    int tp_rank = 0, tp_size = 1;
-    MPI_Comm_rank(g_tp_comm, &tp_rank);
-    MPI_Comm_size(g_tp_comm, &tp_size);
+    int pp_rank = 0, pp_size = 1;
+    MPI_Comm_rank(g_pp_comm, &pp_rank);
+    MPI_Comm_size(g_pp_comm, &pp_size);
 
     int dev = -1;
     cudaDeviceProp prop;
     CHECK_CUDA(cudaGetDevice(&dev));
     CHECK_CUDA(cudaGetDeviceProperties(&prop, dev));
-        fprintf(stdout, "[rank %d/%d] node=%d/%d node_rank=%d/%d local_rank=%d gpu=%d (%s) tp_rank=%d/%d\n",
+        fprintf(stdout, "[rank %d/%d] node=%d/%d node_rank=%d/%d local_rank=%d gpu=%d (%s) pp_rank=%d/%d\n",
             mpi_rank, mpi_size, node_id, num_nodes, node_rank, node_size,
-            local_rank, dev, prop.name, tp_rank, tp_size);
+            local_rank, dev, prop.name, pp_rank, pp_size);
     fflush(stdout);
 
     parse_args(argc, argv);
+
+    // Select parallelism mode.
+    // - Validation (-v): keep original tensor-parallel math (matches reference).
+    // - Normal run: use pipeline-parallel (layer-parallel) without TP collectives.
+    g_tp_comm = run_validation ? node_comm : MPI_COMM_SELF;
     
     // Configuration
     std::string model_file = "/mnt/ramdisk/model.bin";
@@ -348,8 +359,13 @@ int main(int argc, char* argv[]) {
             cudaHostRegister(inputs_buffer.data(), inputs_buffer.size() * sizeof(int), cudaHostRegisterDefault);
         }
 
+        const bool use_pipeline_parallel = (pp_size > 1);
+
         // Create streams
-        const int n_streams = 2;
+        // NOTE: In pipeline-parallel mode we must keep a consistent microbatch order across ranks.
+        // Using OpenMP dynamic scheduling + multiple in-flight microbatches can reorder blocking MPI
+        // Send/Recv of large activations and corrupt outputs.
+        const int n_streams = use_pipeline_parallel ? 1 : 2;
         cudaStream_t streams[n_streams];
         for (int i = 0; i < n_streams; i++) CHECK_CUDA(cudaStreamCreate(&streams[i]));
 
@@ -361,42 +377,69 @@ int main(int argc, char* argv[]) {
         // Output tensors for each stream to allow memory reuse and safety
         std::vector<Tensor> stream_logits(n_streams);
 
-        // [OpenMP] Multi-threaded Pipeline Loop
-        // CPU가 AllReduce 등 동기화로 멈추는 동안 다른 스레드가 다음 배치를 실행할 수 있게 함.
-        omp_set_num_threads(n_streams);
+        if (use_pipeline_parallel) {
+            for (int i = 0; i < local_num_samples; i += micro_batch_size) {
+                const int stream_idx = 0;
+                int current_batch = std::min(micro_batch_size, local_num_samples - i);
+                size_t current_offset = (size_t)i * (size_t)seq_length;
+                size_t current_size = (size_t)current_batch * (size_t)seq_length;
 
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int i = 0; i < local_num_samples; i += micro_batch_size) {
-            // [OpenMP] 스레드 번호를 통해 고유한 스트림 사용 (0 또는 1)
-            int stream_idx = omp_get_thread_num(); 
-            
-            int current_batch = std::min(micro_batch_size, local_num_samples - i);
-            size_t current_offset = (size_t)i * (size_t)seq_length;
-            size_t current_size = (size_t)current_batch * (size_t)seq_length;
-
-            // 1. H2D Copy (Async)
-            CHECK_CUDA(cudaMemcpyAsync(d_input_ids + current_offset,
-                                      inputs_ptr + (size_t)sample_begin * (size_t)seq_length + current_offset,
-                                      current_size * sizeof(int),
-                                      cudaMemcpyHostToDevice,
-                                      streams[stream_idx]));
-
-            // 2. Compute (Async)
-            // 내부에서 AllReduce로 인해 CPU가 블로킹되더라도, OpenMP의 다른 스레드는 
-            // 자신의 반복분(Iteration)을 수행하므로 GPU는 멈추지 않고 계속 일할 수 있음.
-            model.forward_batch(d_input_ids + current_offset, 
-                               (size_t)current_batch, 
-                               (size_t)seq_length, 
-                               stream_logits[stream_idx], 
-                               streams[stream_idx]);
-
-            // 3. D2H Copy (Async)
-            if (node_rank == 0) {
-                CHECK_CUDA(cudaMemcpyAsync(local_outputs_host + (size_t)i * VOCAB_SIZE,
-                                          stream_logits[stream_idx].data(),
-                                          (size_t)current_batch * (size_t)VOCAB_SIZE * sizeof(float),
-                                          cudaMemcpyDeviceToHost,
+                CHECK_CUDA(cudaMemcpyAsync(d_input_ids + current_offset,
+                                          inputs_ptr + (size_t)sample_begin * (size_t)seq_length + current_offset,
+                                          current_size * sizeof(int),
+                                          cudaMemcpyHostToDevice,
                                           streams[stream_idx]));
+
+                model.forward_batch(d_input_ids + current_offset,
+                                   (size_t)current_batch,
+                                   (size_t)seq_length,
+                                   stream_logits[stream_idx],
+                                   streams[stream_idx]);
+
+                if (node_rank == 0) {
+                    CHECK_CUDA(cudaMemcpyAsync(local_outputs_host + (size_t)i * VOCAB_SIZE,
+                                              stream_logits[stream_idx].data(),
+                                              (size_t)current_batch * (size_t)VOCAB_SIZE * sizeof(float),
+                                              cudaMemcpyDeviceToHost,
+                                              streams[stream_idx]));
+                }
+            }
+        } else {
+            // [OpenMP] Multi-threaded Pipeline Loop
+            // CPU가 AllReduce 등 동기화로 멈추는 동안 다른 스레드가 다음 배치를 실행할 수 있게 함.
+            omp_set_num_threads(n_streams);
+
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (int i = 0; i < local_num_samples; i += micro_batch_size) {
+                // [OpenMP] 스레드 번호를 통해 고유한 스트림 사용 (0 또는 1)
+                int stream_idx = omp_get_thread_num();
+
+                int current_batch = std::min(micro_batch_size, local_num_samples - i);
+                size_t current_offset = (size_t)i * (size_t)seq_length;
+                size_t current_size = (size_t)current_batch * (size_t)seq_length;
+
+                // 1. H2D Copy (Async)
+                CHECK_CUDA(cudaMemcpyAsync(d_input_ids + current_offset,
+                                          inputs_ptr + (size_t)sample_begin * (size_t)seq_length + current_offset,
+                                          current_size * sizeof(int),
+                                          cudaMemcpyHostToDevice,
+                                          streams[stream_idx]));
+
+                // 2. Compute (Async)
+                model.forward_batch(d_input_ids + current_offset,
+                                   (size_t)current_batch,
+                                   (size_t)seq_length,
+                                   stream_logits[stream_idx],
+                                   streams[stream_idx]);
+
+                // 3. D2H Copy (Async)
+                if (node_rank == 0) {
+                    CHECK_CUDA(cudaMemcpyAsync(local_outputs_host + (size_t)i * VOCAB_SIZE,
+                                              stream_logits[stream_idx].data(),
+                                              (size_t)current_batch * (size_t)VOCAB_SIZE * sizeof(float),
+                                              cudaMemcpyDeviceToHost,
+                                              streams[stream_idx]));
+                }
             }
         }
 

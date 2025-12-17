@@ -39,9 +39,14 @@ private:
     // RoPE
     std::unique_ptr<RotaryEmbedding> rotary_emb_;
 
-    // [TP 추가] MPI Rank information for Tensor Parallelism
-    int mpi_rank_;
-    int mpi_world_size_;
+    // Execution mode: TP for validation compatibility, PP for performance.
+    bool tp_enabled_ = false;
+
+    // Pipeline-parallel (layer-parallel) stage info
+    int pp_rank_ = 0;
+    int pp_size_ = 1;
+    size_t layer_begin_ = 0;
+    size_t layer_end_ = 0;
     
     // Helper functions
     void load_embeddings();

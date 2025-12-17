@@ -4,7 +4,7 @@ CUX=/usr/local/cuda/bin/nvcc
 CFLAGS=-std=c++14 -O3 -Wall -march=native -mavx2 -mfma -mno-avx512f -fopenmp -I/usr/local/cuda/include -Iinclude
 CUDA_CFLAGS:=$(foreach option, $(CFLAGS), -Xcompiler=$(option) -arch=sm_75)
 LDFLAGS=-pthread -L/usr/local/cuda/lib64
-LDLIBS=-lstdc++ -lcudart -lm -lmpi -lmpi_cxx
+LDLIBS=-lstdc++ -lcudart -lcublas -lm -lmpi -lmpi_cxx
 
 TARGET=main
 OBJECTS=obj/main.o obj/model.o obj/model_loader.o obj/tensor.o obj/layer.o

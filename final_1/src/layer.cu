@@ -1,8 +1,7 @@
 #include "layer.h"
-#include <iostream>
-#include <vector>
 #include <cmath>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 #include <cfloat>
 
 // ============================================================================
@@ -10,260 +9,33 @@
 // ============================================================================
 
 #define CEIL_DIV(x, y) (((x) + (y) - 1) / (y))
-#define TILE_SIZE 32
-#define WARP_SIZE 32
+
+#define CHECK_CUBLAS(call)                                                      \
+    do {                                                                        \
+        cublasStatus_t status_ = (call);                                        \
+        if (status_ != CUBLAS_STATUS_SUCCESS) {                                 \
+            fprintf(stderr, "cuBLAS error (%s:%d): %d\n", __FILE__, __LINE__, \
+                    (int)status_);                                              \
+            exit(EXIT_FAILURE);                                                 \
+        }                                                                       \
+    } while (0)
+
+static inline cublasHandle_t get_cublas_handle() {
+    static cublasHandle_t handle = [] {
+        cublasHandle_t h;
+        CHECK_CUBLAS(cublasCreate(&h));
+        return h;
+    }();
+    return handle;
+}
 
 // Vectorized Memory Access Helper
 #define FETCH_FLOAT4(pointer) (reinterpret_cast<const float4*>(&(pointer))[0])
 #define STORE_FLOAT4(pointer, value) (reinterpret_cast<float4*>(&(pointer))[0] = value)
 
-// Warp Reduce Sum
-__device__ inline float warp_reduce_sum(float val) {
-    #pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-        val += __shfl_down_sync(0xffffffff, val, offset);
-    }
-    return val;
-}
-
-// Block Reduce Sum
-__device__ inline float block_reduce_sum(float val) {
-    static __shared__ float shared[32]; 
-    int lane = threadIdx.x % WARP_SIZE;
-    int wid = threadIdx.x / WARP_SIZE;
-
-    val = warp_reduce_sum(val);
-
-    if (lane == 0) shared[wid] = val;
-    __syncthreads();
-
-    val = (threadIdx.x < blockDim.x / WARP_SIZE) ? shared[lane] : 0.0f;
-    if (wid == 0) val = warp_reduce_sum(val);
-
-    return val;
-}
-
 // ============================================================================
-// 1. High-Performance MatMul Transposed (Tiled + Register Blocking + Double Buffering)
+// 1. Matrix Multiplication (cuBLAS-backed)
 // ============================================================================
-
-// C = A × B^T where A is (M, K) and B is (N, K) stored row-major
-// Each block computes a 128×128 tile of C
-// Each thread computes an 8×8 sub-tile
-// Double buffering hides memory latency
-
-#define BM 128
-#define BN 128
-#define BK 16
-#define TM 8
-#define TN 8
-
-__global__ __launch_bounds__(256)
-void matmul_transposed_tiled_kernel(const float* __restrict__ A,
-                                    const float* __restrict__ B,
-                                    float* __restrict__ C,
-                                    int M, int K, int N) {
-    // Shared memory with double buffering
-    __shared__ float As[2][BK][BM];
-    __shared__ float Bs[2][BK][BN];
-
-    // Accumulators in registers (8×8 per thread)
-    float accum[TM][TN] = {0.0f};
-
-    int tid = threadIdx.y * blockDim.x + threadIdx.x;
-    int bx = blockIdx.x;
-    int by = blockIdx.y;
-
-    int A_row_base = by * BM;
-    int B_row_base = bx * BN;  // B is (N, K), so this is the N dimension
-
-    int write_idx = 0;
-    int read_idx = 0;
-
-    // Vectorized loading indices
-    int t_row = tid / 2;       // 0..127
-    int t_col = (tid % 2) * 8; // 0 or 8
-
-    // Load first tile into buffer 0
-    {
-        // Load A tile
-        int row = t_row;
-        int col = t_col;
-        int g_r = A_row_base + row;
-        int g_c = col;
-
-        if (g_r < M) {
-            float4 v1 = reinterpret_cast<const float4*>(&A[g_r * K + g_c])[0];
-            float4 v2 = reinterpret_cast<const float4*>(&A[g_r * K + g_c + 4])[0];
-            As[0][col + 0][row] = v1.x; As[0][col + 1][row] = v1.y;
-            As[0][col + 2][row] = v1.z; As[0][col + 3][row] = v1.w;
-            As[0][col + 4][row] = v2.x; As[0][col + 5][row] = v2.y;
-            As[0][col + 6][row] = v2.z; As[0][col + 7][row] = v2.w;
-        } else {
-            for (int i = 0; i < 8; ++i) As[0][col + i][row] = 0.0f;
-        }
-
-        // Load B tile
-        int g_n = B_row_base + row;
-        int g_k = col;
-
-        if (g_n < N) {
-            float4 v1 = reinterpret_cast<const float4*>(&B[g_n * K + g_k])[0];
-            float4 v2 = reinterpret_cast<const float4*>(&B[g_n * K + g_k + 4])[0];
-            Bs[0][col + 0][row] = v1.x; Bs[0][col + 1][row] = v1.y;
-            Bs[0][col + 2][row] = v1.z; Bs[0][col + 3][row] = v1.w;
-            Bs[0][col + 4][row] = v2.x; Bs[0][col + 5][row] = v2.y;
-            Bs[0][col + 6][row] = v2.z; Bs[0][col + 7][row] = v2.w;
-        } else {
-            for (int i = 0; i < 8; ++i) Bs[0][col + i][row] = 0.0f;
-        }
-    }
-
-    __syncthreads();
-
-    // Main loop over K dimension
-    for (int k = BK; k < K; k += BK) {
-        write_idx = 1 - read_idx;
-
-        // Compute using current buffer
-        #pragma unroll
-        for (int kk = 0; kk < BK; ++kk) {
-            #pragma unroll
-            for (int r = 0; r < TM; ++r) {
-                #pragma unroll
-                for (int c = 0; c < TN; ++c) {
-                    accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
-                                   Bs[read_idx][kk][threadIdx.x * TN + c];
-                }
-            }
-        }
-
-        // Load next A tile
-        {
-            int row = t_row;
-            int col = t_col;
-            int g_r = A_row_base + row;
-            int g_c = k + col; // Next tile
-
-            if (g_r < M && g_c < K) { // Check K boundary for safety
-                float4 v1 = reinterpret_cast<const float4*>(&A[g_r * K + g_c])[0];
-                float4 v2 = reinterpret_cast<const float4*>(&A[g_r * K + g_c + 4])[0];
-                As[write_idx][col + 0][row] = v1.x; As[write_idx][col + 1][row] = v1.y;
-                As[write_idx][col + 2][row] = v1.z; As[write_idx][col + 3][row] = v1.w;
-                As[write_idx][col + 4][row] = v2.x; As[write_idx][col + 5][row] = v2.y;
-                As[write_idx][col + 6][row] = v2.z; As[write_idx][col + 7][row] = v2.w;
-            } else {
-                for (int i = 0; i < 8; ++i) As[write_idx][col + i][row] = 0.0f;
-            }
-        }
-
-        // Load next B tile
-        {
-            int row = t_row;
-            int col = t_col;
-            int g_n = B_row_base + row;
-            int g_k = k + col; // Next tile
-
-            if (g_n < N && g_k < K) {
-                float4 v1 = reinterpret_cast<const float4*>(&B[g_n * K + g_k])[0];
-                float4 v2 = reinterpret_cast<const float4*>(&B[g_n * K + g_k + 4])[0];
-                Bs[write_idx][col + 0][row] = v1.x; Bs[write_idx][col + 1][row] = v1.y;
-                Bs[write_idx][col + 2][row] = v1.z; Bs[write_idx][col + 3][row] = v1.w;
-                Bs[write_idx][col + 4][row] = v2.x; Bs[write_idx][col + 5][row] = v2.y;
-                Bs[write_idx][col + 6][row] = v2.z; Bs[write_idx][col + 7][row] = v2.w;
-            } else {
-                for (int i = 0; i < 8; ++i) Bs[write_idx][col + i][row] = 0.0f;
-            }
-        }
-
-        __syncthreads();
-        read_idx = write_idx;
-    }
-
-    // Process last tile
-    #pragma unroll
-    for (int kk = 0; kk < BK; ++kk) {
-        #pragma unroll
-        for (int r = 0; r < TM; ++r) {
-            #pragma unroll
-            for (int c = 0; c < TN; ++c) {
-                accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
-                               Bs[read_idx][kk][threadIdx.x * TN + c];
-            }
-        }
-    }
-
-    // Write results to global memory
-    int g_row_start = by * BM + threadIdx.y * TM;
-    int g_col_start = bx * BN + threadIdx.x * TN;
-
-    #pragma unroll
-    for (int r = 0; r < TM; ++r) {
-        #pragma unroll
-        for (int c = 0; c < TN; ++c) {
-            int g_r = g_row_start + r;
-            int g_c = g_col_start + c;
-            if (g_r < M && g_c < N) {
-                C[g_r * N + g_c] = accum[r][c];
-            }
-        }
-    }
-}
-
-// ============================================================================
-// 2. Tiled Matrix Multiplication (Attention)
-// ============================================================================
-
-// Standard Tiling with Coalesced Loading + Unrolling
-// Grid: (CEIL(N/32), CEIL(M/32)), Block: (32, 32)
-__global__ void matmul_tiled_kernel(const float* __restrict__ A, 
-                                    const float* __restrict__ B, 
-                                    float* __restrict__ C, 
-                                    int M, int K, int N) {
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
-    int row = blockIdx.y * TILE_SIZE + ty;
-    int col = blockIdx.x * TILE_SIZE + tx;
-
-    float acc = 0.0f;
-
-    __shared__ float As[TILE_SIZE][TILE_SIZE];
-    __shared__ float Bs[TILE_SIZE][TILE_SIZE];
-
-    int num_tiles = (K + TILE_SIZE - 1) / TILE_SIZE;
-
-    for (int t = 0; t < num_tiles; ++t) {
-        int tile_k = t * TILE_SIZE;
-
-        // Load A (Coalesced)
-        if (row < M && (tile_k + tx) < K) {
-            As[ty][tx] = A[row * K + tile_k + tx];
-        } else {
-            As[ty][tx] = 0.0f;
-        }
-
-        // Load B (Coalesced)
-        if ((tile_k + ty) < K && col < N) {
-            Bs[ty][tx] = B[(tile_k + ty) * N + col];
-        } else {
-            Bs[ty][tx] = 0.0f;
-        }
-
-        __syncthreads();
-
-        // Compute (Unrolled for ILP)
-        #pragma unroll
-        for (int k = 0; k < TILE_SIZE; ++k) {
-            acc += As[ty][k] * Bs[k][tx];
-        }
-
-        __syncthreads();
-    }
-
-    if (row < M && col < N) {
-        C[row * N + col] = acc;
-    }
-}
 
 // ============================================================================
 // 3. Vectorized Element-wise Kernels
@@ -475,18 +247,36 @@ __global__ void causal_conv1d_kernel(const float* x, const float* weight, const 
 
 namespace tensor_ops {
 
-void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
-    int M = a.size(0), K = a.size(1), N = b.size(1);
-    dim3 block(TILE_SIZE, TILE_SIZE), grid(CEIL_DIV(N, TILE_SIZE), CEIL_DIV(M, TILE_SIZE));
-    matmul_tiled_kernel<<<grid, block>>>(a.data(), b.data(), c.data(), M, K, N);
-    CHECK_CUDA(cudaGetLastError());
+// Row-major GEMM: C[M,N] = A[M,K] * B[K,N]
+// Implemented via cuBLAS column-major GEMM by computing C^T = B^T * A^T.
+void matmul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
+    int M = (int)a.size(0), K = (int)a.size(1), N = (int)b.size(1);
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasHandle_t h = get_cublas_handle();
+    CHECK_CUBLAS(cublasSetStream(h, stream));
+    CHECK_CUBLAS(cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N,
+                             N, M, K,
+                             &alpha,
+                             b.data(), N,
+                             a.data(), K,
+                             &beta,
+                             c.data(), N));
 }
 
 void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
-    int M = a.size(0), K = a.size(1), N = b.size(0);
-    dim3 block(16, 16), grid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
-    matmul_transposed_tiled_kernel<<<grid, block, 0, stream>>>(a.data(), b.data(), c.data(), M, K, N);
-    CHECK_CUDA(cudaGetLastError());
+    // Row-major: C[M,N] = A[M,K] * B[N,K]^T
+    // C^T = B * A^T. With row-major storage, treat B as col-major (K,N) then op(T) -> (N,K).
+    int M = (int)a.size(0), K = (int)a.size(1), N = (int)b.size(0);
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasHandle_t h = get_cublas_handle();
+    CHECK_CUBLAS(cublasSetStream(h, stream));
+    CHECK_CUBLAS(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N,
+                             N, M, K,
+                             &alpha,
+                             b.data(), K,
+                             a.data(), K,
+                             &beta,
+                             c.data(), N));
 }
 
 #define VEC_LAUNCH(kernel, n, ...) \
