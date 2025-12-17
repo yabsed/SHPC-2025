@@ -337,56 +337,35 @@ int main(int argc, char* argv[]) {
             cudaHostRegister(inputs_buffer.data(), inputs_buffer.size() * sizeof(int), cudaHostRegisterDefault);
         }
 
-        // Create streams
-        const int n_streams = 2;
-        cudaStream_t streams[n_streams];
-        for (int i = 0; i < n_streams; i++) CHECK_CUDA(cudaStreamCreate(&streams[i]));
-
         // Allocate device memory for inputs
         int* d_input_ids = nullptr;
         size_t total_ids_count = (size_t)local_num_samples * (size_t)seq_length;
         CHECK_CUDA(cudaMalloc(&d_input_ids, total_ids_count * sizeof(int)));
 
-        // Output tensors for each stream to allow memory reuse and safety
-        std::vector<Tensor> stream_logits(n_streams);
+        // Copy all inputs to device first (synchronous for simplicity)
+        CHECK_CUDA(cudaMemcpy(d_input_ids,
+                             inputs_ptr + (size_t)sample_begin * (size_t)seq_length,
+                             total_ids_count * sizeof(int),
+                             cudaMemcpyHostToDevice));
 
-        // Pipeline loop
-        for (int i = 0; i < local_num_samples; i += micro_batch_size) {
-            int stream_idx = (i / micro_batch_size) % n_streams;
-            int current_batch = std::min(micro_batch_size, local_num_samples - i);
-            size_t current_offset = (size_t)i * (size_t)seq_length;
-            size_t current_size = (size_t)current_batch * (size_t)seq_length;
+        // Single output tensor for the entire batch
+        Tensor logits_batch;
 
-            // 1. H2D Copy (Async)
-            CHECK_CUDA(cudaMemcpyAsync(d_input_ids + current_offset,
-                                      inputs_ptr + (size_t)sample_begin * (size_t)seq_length + current_offset,
-                                      current_size * sizeof(int),
-                                      cudaMemcpyHostToDevice,
-                                      streams[stream_idx]));
+        // Process all samples in one batch
+        model.forward_batch(d_input_ids, 
+                           (size_t)local_num_samples, 
+                           (size_t)seq_length, 
+                           logits_batch);
 
-            // 2. Compute (Async)
-            model.forward_batch(d_input_ids + current_offset, 
-                               (size_t)current_batch, 
-                               (size_t)seq_length, 
-                               stream_logits[stream_idx], 
-                               streams[stream_idx]);
-
-            // 3. D2H Copy (Async)
-            if (node_rank == 0) {
-                CHECK_CUDA(cudaMemcpyAsync(local_outputs_host + (size_t)i * VOCAB_SIZE,
-                                          stream_logits[stream_idx].data(),
-                                          (size_t)current_batch * (size_t)VOCAB_SIZE * sizeof(float),
-                                          cudaMemcpyDeviceToHost,
-                                          streams[stream_idx]));
-            }
+        // Copy results back to host (synchronous)
+        if (node_rank == 0) {
+            CHECK_CUDA(cudaMemcpy(local_outputs_host,
+                                 logits_batch.data(),
+                                 (size_t)local_num_samples * (size_t)VOCAB_SIZE * sizeof(float),
+                                 cudaMemcpyDeviceToHost));
         }
 
-        // Synchronize and cleanup
-        for (int i = 0; i < n_streams; i++) {
-            CHECK_CUDA(cudaStreamSynchronize(streams[i]));
-            CHECK_CUDA(cudaStreamDestroy(streams[i]));
-        }
-        
+        CHECK_CUDA(cudaDeviceSynchronize());
         CHECK_CUDA(cudaFree(d_input_ids));
         
         if (mpi_rank != 0) {

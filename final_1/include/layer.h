@@ -28,23 +28,28 @@ private:
 };
 
 // MLP Layer (Feed-Forward Network)
+// [구조 개혁 Phase 1] Stateless 구조로 변경: 내부 텐서 저장소 제거
 class MLP {
 public:
     MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file);
-    void forward(const Tensor& x, Tensor& y);
-    void forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce = true);
+    
+        size_t local_intermediate_size() const { return w1_.size(0); }
+
+    // 1. Dense Layer용 Wrapper (기존 호환성 유지)
+    // 내부적으로 임시 Workspace를 Pool에서 빌려 쓰거나 할당함
+    void forward(const Tensor& x, Tensor& y, cudaStream_t stream);
+
+    // 2. [핵심] MoE용 High-Performance Forward (Zero-Allocation)
+    // 외부에서 미리 할당된 포인터(workspace_ptr)를 받아 락 없이 실행
+    void forward(const Tensor& x, float* output_ptr, float* workspace_ptr, 
+                 size_t num_tokens, size_t hidden_size, cudaStream_t stream);
     
 private:
     Tensor w1_;  // up projection
     Tensor w3_;  // gate projection
     Tensor w2_;  // down projection
 
-    // Workspace buffers (reduce per-forward cudaMalloc in MoE expert loop)
-    Tensor gate_storage_;
-    Tensor gate_silu_storage_;
-    Tensor up_storage_;
-    Tensor hidden_storage_;
-    Tensor y_storage_;
+    // [삭제됨] 병목의 원인이던 gate_storage_ 등 상태 변수 완전 제거
     
     // [TP 추가] Tensor Parallelism 상태
     int mpi_rank_;
@@ -52,6 +57,7 @@ private:
 };
 
 // Sparse MoE Block
+// [구조 개혁 Phase 2] Global Workspace 및 Parallel Dispatch 지원
 class SparseMoeBlock {
 public:
     SparseMoeBlock(int layer_idx);
@@ -62,6 +68,11 @@ private:
     Tensor gate_;  // router
     std::vector<MLP> experts_;
     Tensor expert_bias_;  // optional
+
+    // [추가됨] 모든 Expert가 공유할 거대 워크스페이스 (Pre-allocated)
+    // cudaMalloc 오버헤드와 Mutex 경합을 원천 차단
+    float* d_global_workspace_ = nullptr;
+    size_t global_workspace_size_ = 0;
 
     // GPU routing buffers (to avoid D2H logits + per-step cudaMalloc)
     int* d_topk_indices_ = nullptr;
@@ -91,12 +102,12 @@ private:
     int mpi_rank_;
     int mpi_world_size_;
 
-    // Expert-parallel GPU execution resources (single-rank only)
+    // Expert-parallel GPU execution resources
+    // TP 모드에서도 활성화하여 병렬성을 극대화함
     std::vector<cudaStream_t> expert_streams_;
     std::vector<cudaEvent_t> expert_done_events_;
     cudaEvent_t gather_done_event_ = nullptr;
     int num_expert_streams_ = 0;
-    bool expert_parallel_initialized_ = false;
     
     void route_tokens(const Tensor& router_logits, cudaStream_t stream = 0);
 };
@@ -137,7 +148,7 @@ private:
     Tensor out_proj_bias_;
     int layer_idx_;
     
-    // [TP 추가] ShortConv는 보통 TP를 안하거나 복제하지만, 구조상 추가해둠
+    // [TP 추가]
     int mpi_rank_;
     int mpi_world_size_;
 };
