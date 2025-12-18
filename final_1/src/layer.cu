@@ -3,45 +3,16 @@
 #include <vector>
 #include <cmath>
 #include <cuda_runtime.h>
-#include <cfloat>
 
 // ============================================================================
 // Macros & Helper Functions
 // ============================================================================
 
 #define CEIL_DIV(x, y) (((x) + (y) - 1) / (y))
-#define TILE_SIZE 32
-#define WARP_SIZE 32
 
 // Vectorized Memory Access Helper
 #define FETCH_FLOAT4(pointer) (reinterpret_cast<const float4*>(&(pointer))[0])
 #define STORE_FLOAT4(pointer, value) (reinterpret_cast<float4*>(&(pointer))[0] = value)
-
-// Warp Reduce Sum
-__device__ inline float warp_reduce_sum(float val) {
-    #pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-        val += __shfl_down_sync(0xffffffff, val, offset);
-    }
-    return val;
-}
-
-// Block Reduce Sum
-__device__ inline float block_reduce_sum(float val) {
-    static __shared__ float shared[32]; 
-    int lane = threadIdx.x % WARP_SIZE;
-    int wid = threadIdx.x / WARP_SIZE;
-
-    val = warp_reduce_sum(val);
-
-    if (lane == 0) shared[wid] = val;
-    __syncthreads();
-
-    val = (threadIdx.x < blockDim.x / WARP_SIZE) ? shared[lane] : 0.0f;
-    if (wid == 0) val = warp_reduce_sum(val);
-
-    return val;
-}
 
 // ============================================================================
 // 1. High-Performance MatMul Transposed (Tiled + Register Blocking + Double Buffering)
@@ -454,61 +425,6 @@ void matmul_transposed_tiled_kernel(const float* __restrict__ A,
 }
 
 // ============================================================================
-// 2. Tiled Matrix Multiplication (Attention)
-// ============================================================================
-
-// Standard Tiling with Coalesced Loading + Unrolling
-// Grid: (CEIL(N/32), CEIL(M/32)), Block: (32, 32)
-__global__ void matmul_tiled_kernel(const float* __restrict__ A, 
-                                    const float* __restrict__ B, 
-                                    float* __restrict__ C, 
-                                    int M, int K, int N) {
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
-    int row = blockIdx.y * TILE_SIZE + ty;
-    int col = blockIdx.x * TILE_SIZE + tx;
-
-    float acc = 0.0f;
-
-    __shared__ float As[TILE_SIZE][TILE_SIZE];
-    __shared__ float Bs[TILE_SIZE][TILE_SIZE];
-
-    int num_tiles = (K + TILE_SIZE - 1) / TILE_SIZE;
-
-    for (int t = 0; t < num_tiles; ++t) {
-        int tile_k = t * TILE_SIZE;
-
-        // Load A (Coalesced)
-        if (row < M && (tile_k + tx) < K) {
-            As[ty][tx] = A[row * K + tile_k + tx];
-        } else {
-            As[ty][tx] = 0.0f;
-        }
-
-        // Load B (Coalesced)
-        if ((tile_k + ty) < K && col < N) {
-            Bs[ty][tx] = B[(tile_k + ty) * N + col];
-        } else {
-            Bs[ty][tx] = 0.0f;
-        }
-
-        __syncthreads();
-
-        // Compute (Unrolled for ILP)
-        #pragma unroll
-        for (int k = 0; k < TILE_SIZE; ++k) {
-            acc += As[ty][k] * Bs[k][tx];
-        }
-
-        __syncthreads();
-    }
-
-    if (row < M && col < N) {
-        C[row * N + col] = acc;
-    }
-}
-
-// ============================================================================
 // 3. Vectorized Element-wise Kernels
 // ============================================================================
 
@@ -521,29 +437,8 @@ __global__ void name##_kernel_vec(const float* a, const float* b, float* c, size
     } else for (int i = idx; i < n && i < idx + 4; i++) c[i] = a[i] op b[i]; \
 }
 
-#define VEC_KERNEL_SCALAR(name, op) \
-__global__ void name##_scalar_kernel_vec(const float* a, float b, float* c, size_t n) { \
-    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4; \
-    if (idx + 3 < n) { \
-        float4 va = FETCH_FLOAT4(a[idx]); \
-        STORE_FLOAT4(c[idx], make_float4(va.x op b, va.y op b, va.z op b, va.w op b)); \
-    } else for (int i = idx; i < n && i < idx + 4; i++) c[i] = a[i] op b; \
-}
-
 VEC_KERNEL_BINARY(add, +)
-VEC_KERNEL_SCALAR(add, +)
 VEC_KERNEL_BINARY(mul, *)
-VEC_KERNEL_SCALAR(mul, *)
-
-__global__ void silu_kernel_vec(const float* x, float* y, size_t n) {
-    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    if (idx + 3 < n) {
-        float4 vx = FETCH_FLOAT4(x[idx]);
-        STORE_FLOAT4(y[idx], make_float4(
-            vx.x / (1.0f + expf(-vx.x)), vx.y / (1.0f + expf(-vx.y)),
-            vx.z / (1.0f + expf(-vx.z)), vx.w / (1.0f + expf(-vx.w))));
-    } else for (int i = idx; i < n && i < idx + 4; i++) y[i] = x[i] / (1.0f + expf(-x[i]));
-}
 
 // ============================================================================
 // Fused Kernels for Reduced Memory Bandwidth
@@ -571,22 +466,6 @@ __global__ void silu_mul_kernel_vec(const float* gate, const float* up, float* o
     }
 }
 
-__global__ void sigmoid_kernel_vec(const float* x, float* y, size_t n) {
-    size_t idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    if (idx + 3 < n) {
-        float4 vx = FETCH_FLOAT4(x[idx]);
-        float4 vy;
-        vy.x = 1.0f / (1.0f + expf(-vx.x));
-        vy.y = 1.0f / (1.0f + expf(-vx.y));
-        vy.z = 1.0f / (1.0f + expf(-vx.z));
-        vy.w = 1.0f / (1.0f + expf(-vx.w));
-        STORE_FLOAT4(y[idx], vy);
-    } else {
-        for (size_t i = idx; i < n && i < idx + 4; i++) {
-            y[i] = 1.0f / (1.0f + expf(-x[i]));
-        }
-    }
-}
 
 // 4. Optimized RMS Norm (Vectorized Load + ILP)
 __global__ void rms_norm_kernel(const float* x, const float* weight, float eps, float* y, int hidden_size) {
@@ -643,82 +522,6 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float eps, 
     }
 }
 
-// 5. Optimized Softmax with float4 Vectorization
-__global__ void softmax_kernel(const float* x, float* y, int hidden_size) {
-    int row = blockIdx.x;
-    int tid = threadIdx.x;
-    extern __shared__ float sdata[];
-
-    const float* x_row = x + row * hidden_size;
-    float* y_row = y + row * hidden_size;
-    
-    int vec_size = hidden_size / 4;
-    const float4* x_vec = reinterpret_cast<const float4*>(x_row);
-    float4* y_vec = reinterpret_cast<float4*>(y_row);
-
-    // Phase 1: Find max (vectorized)
-    float local_max = -FLT_MAX;
-    for (int i = tid; i < vec_size; i += blockDim.x) {
-        float4 v = x_vec[i];
-        local_max = fmaxf(local_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
-    }
-    // Handle remainder
-    for (int i = vec_size * 4 + tid; i < hidden_size; i += blockDim.x) {
-        local_max = fmaxf(local_max, x_row[i]);
-    }
-    sdata[tid] = local_max;
-    __syncthreads();
-
-    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] = fmaxf(sdata[tid], sdata[tid + s]);
-        __syncthreads();
-    }
-    float max_val = sdata[0];
-    __syncthreads();
-
-    // Phase 2: Compute exp and sum (vectorized)
-    float local_sum = 0.0f;
-    for (int i = tid; i < vec_size; i += blockDim.x) {
-        float4 vx = x_vec[i];
-        float4 vy;
-        vy.x = expf(vx.x - max_val);
-        vy.y = expf(vx.y - max_val);
-        vy.z = expf(vx.z - max_val);
-        vy.w = expf(vx.w - max_val);
-        y_vec[i] = vy;
-        local_sum += vy.x + vy.y + vy.z + vy.w;
-    }
-    // Handle remainder
-    for (int i = vec_size * 4 + tid; i < hidden_size; i += blockDim.x) {
-        float val = expf(x_row[i] - max_val);
-        y_row[i] = val;
-        local_sum += val;
-    }
-    sdata[tid] = local_sum;
-    __syncthreads();
-
-    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
-        __syncthreads();
-    }
-    float sum_val = sdata[0];
-    
-    float inv_sum = 1.0f / sum_val;
-    
-    // Phase 3: Normalize (vectorized)
-    for (int i = tid; i < vec_size; i += blockDim.x) {
-        float4 vy = y_vec[i];
-        vy.x *= inv_sum;
-        vy.y *= inv_sum;
-        vy.z *= inv_sum;
-        vy.w *= inv_sum;
-        y_vec[i] = vy;
-    }
-    // Handle remainder
-    for (int i = vec_size * 4 + tid; i < hidden_size; i += blockDim.x) {
-        y_row[i] *= inv_sum;
-    }
-}
 
 // 6. RoPE Kernels
 __global__ void compute_rope_kernel(int head_dim, size_t max_seq_len, float theta, float* cos, float* sin) {
@@ -802,13 +605,6 @@ __global__ void causal_conv1d_kernel(const float* x, const float* weight, const 
 
 namespace tensor_ops {
 
-void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
-    int M = a.size(0), K = a.size(1), N = b.size(1);
-    dim3 block(TILE_SIZE, TILE_SIZE), grid(CEIL_DIV(N, TILE_SIZE), CEIL_DIV(M, TILE_SIZE));
-    matmul_tiled_kernel<<<grid, block>>>(a.data(), b.data(), c.data(), M, K, N);
-    CHECK_CUDA(cudaGetLastError());
-}
-
 void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
     int M = a.size(0), K = a.size(1), N = b.size(0);
     dim3 block(16, 16), grid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
@@ -816,24 +612,6 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t
     CHECK_CUDA(cudaGetLastError());
 }
 
-// Fused RMSNorm + MatMul Transposed: C = RMSNorm(A, weight, eps) × B^T
-// Eliminates intermediate RMSNorm output buffer
-void rms_norm_matmul_transposed(const Tensor& a, const Tensor& b, 
-                                 const Tensor& rms_weight, float eps,
-                                 Tensor& c, float* inv_rms_buffer, cudaStream_t stream) {
-    int M = a.size(0), K = a.size(1), N = b.size(0);
-    
-    // Step 1: Compute inverse RMS for each row
-    int threads = std::min(256, (K <= 256 ? 256 : K <= 512 ? 512 : 1024));
-    compute_inv_rms_kernel<<<M, threads, threads * sizeof(float), stream>>>(
-        a.data(), inv_rms_buffer, eps, M, K);
-    
-    // Step 2: Fused RMSNorm + MatMul
-    dim3 block(16, 16), grid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
-    rms_norm_matmul_transposed_kernel<<<grid, block, 0, stream>>>(
-        a.data(), b.data(), inv_rms_buffer, rms_weight.data(), c.data(), M, K, N);
-    CHECK_CUDA(cudaGetLastError());
-}
 
 // Compute only inv_rms (for reuse across multiple matmuls)
 void compute_inv_rms(const Tensor& a, float eps, float* inv_rms_buffer, cudaStream_t stream) {
@@ -859,27 +637,13 @@ void matmul_transposed_with_rms(const Tensor& a, const Tensor& b,
     kernel<<<CEIL_DIV(CEIL_DIV(n, 4), 256), 256, 0, stream>>>(__VA_ARGS__, n)
 
 void add(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(add_kernel_vec, a.size(), a.data(), b.data(), c.data()); }
-void add_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(add_scalar_kernel_vec, a.size(), a.data(), b, c.data()); }
 void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(mul_kernel_vec, a.size(), a.data(), b.data(), c.data()); }
-void mul_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(mul_scalar_kernel_vec, a.size(), a.data(), b, c.data()); }
-void silu(const Tensor& x, Tensor& y, cudaStream_t stream) { VEC_LAUNCH(silu_kernel_vec, x.size(), x.data(), y.data()); }
 
 // Fused SiLU + Mul: out = silu(gate) * up
 void silu_mul(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream) {
     VEC_LAUNCH(silu_mul_kernel_vec, gate.size(), gate.data(), up.data(), out.data());
 }
 
-void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream) {
-    VEC_LAUNCH(sigmoid_kernel_vec, x.size(), x.data(), y.data());
-}
-
-void softmax(const Tensor& x, Tensor& y, int dim, cudaStream_t stream) {
-    size_t outer = 1;
-    for (size_t i = 0; i < x.ndim() - 1; i++) outer *= x.size(i);
-    size_t inner = x.size(-1);
-    int threads = std::min(1024, (int)inner <= 256 ? 256 : (int)inner <= 512 ? 512 : 1024);
-    softmax_kernel<<<outer, threads, threads * sizeof(float), stream>>>(x.data(), y.data(), inner);
-}
 
 void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y, cudaStream_t stream) {
     size_t outer = 1;

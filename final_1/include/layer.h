@@ -34,7 +34,6 @@ private:
 class MLP {
 public:
     MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file);
-    void forward(const Tensor& x, Tensor& y);
     void forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce = true);
     
     // Fused RMSNorm + MLP forward (eliminates intermediate RMSNorm output)

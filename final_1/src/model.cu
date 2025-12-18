@@ -20,65 +20,6 @@ extern MPI_Comm g_tp_comm;
 std::unique_ptr<ModelLoader> g_model_loader;
 
 // ============================================================================
-// P2P Communication Helpers
-// ============================================================================
-
-// 최대 TP 사이즈 (GPU 개수)
-#define MAX_TP_SIZE 8
-
-// P2P 상태 관리 구조체 (싱글톤)
-struct P2PState {
-    bool initialized = false;
-    float* peer_ptrs[MAX_TP_SIZE]; // 다른 GPU의 메모리 주소를 저장
-    int world_size = 0;
-    int rank = 0;
-    
-    // P2P 초기화: 모든 GPU가 서로 접근 가능하도록 설정하고 주소 교환
-    void init(int r, int ws, MPI_Comm comm) {
-        if (initialized) return;
-        rank = r;
-        world_size = ws;
-        if (world_size > MAX_TP_SIZE) {
-            fprintf(stderr, "TP size %d > MAX_TP_SIZE %d\n", world_size, MAX_TP_SIZE);
-            exit(1);
-        }
-
-        // 1. P2P 접근 활성화 (NVLink/PCIe 직접 연결)
-        for (int i = 0; i < world_size; i++) {
-            if (i != rank) {
-                // 특정 GPU와의 P2P 접근 활성화 시도
-                cudaError_t err = cudaDeviceEnablePeerAccess(i, 0);
-                // 이미 활성화되어 있거나(cudaErrorPeerAccessAlreadyEnabled) 성공하면 OK
-                if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
-                    // P2P 지원 안되면 기존 방식 써야 함 (여기서는 강제 진행 경고만)
-                    // 실제 상용 코드에서는 fallback 로직이 필요하나, 과제 환경상 무시
-                    // fprintf(stderr, "Warning: P2P access to dev %d failed (rank %d)\n", i, rank);
-                }
-            }
-        }
-        initialized = true;
-    }
-};
-
-static P2PState g_p2p_state;
-
-// P2P 리덕션 커널: 각 스레드가 동료 GPU의 데이터를 직접 읽어와서 합산
-__global__ void p2p_allreduce_kernel(float* dest, float** src_ptrs, int count, int rank, int world_size) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= count) return;
-
-    float sum = 0.0f;
-    // 모든 GPU(자신 포함)의 버퍼에서 읽어옴
-    for (int i = 0; i < world_size; i++) {
-        // src_ptrs[i]는 i번 랭크의 GPU 메모리 주소
-        // 주의: 자기 자신(rank)의 데이터도 src_ptrs[rank]에 있으므로 읽어서 더함
-        float val = src_ptrs[i][idx];
-        sum += val;
-    }
-    dest[idx] = sum;
-}
-
-// ============================================================================
 // CUDA Kernels
 // ============================================================================
 
@@ -755,11 +696,6 @@ MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::stri
     w3_ = load_and_slice_tensor(w3_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
     w2_ = load_and_slice_tensor(w2_file, SliceType::COLUMN, mpi_rank_, mpi_world_size_);
 }
-
-void MLP::forward(const Tensor& x, Tensor& y) {
-    forward(x, y, 0, true);
-}
-
 void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce) {
     size_t num_tokens;
     size_t hidden_size;
