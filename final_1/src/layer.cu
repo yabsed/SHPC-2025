@@ -302,9 +302,21 @@ __global__ void silu_kernel_vec(const float* x, float* y, size_t n) {
     } else for (int i = idx; i < n && i < idx + 4; i++) y[i] = x[i] / (1.0f + expf(-x[i]));
 }
 
-__global__ void sigmoid_kernel(const float* x, float* y, size_t n) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) y[idx] = 1.0f / (1.0f + expf(-x[idx]));
+__global__ void sigmoid_kernel_vec(const float* x, float* y, size_t n) {
+    size_t idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        float4 vx = FETCH_FLOAT4(x[idx]);
+        float4 vy;
+        vy.x = 1.0f / (1.0f + expf(-vx.x));
+        vy.y = 1.0f / (1.0f + expf(-vx.y));
+        vy.z = 1.0f / (1.0f + expf(-vx.z));
+        vy.w = 1.0f / (1.0f + expf(-vx.w));
+        STORE_FLOAT4(y[idx], vy);
+    } else {
+        for (size_t i = idx; i < n && i < idx + 4; i++) {
+            y[i] = 1.0f / (1.0f + expf(-x[i]));
+        }
+    }
 }
 
 // 4. Optimized RMS Norm (Vectorized Load + ILP)
@@ -362,15 +374,28 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float eps, 
     }
 }
 
-// 5. Standard Softmax (Kept Robust)
+// 5. Optimized Softmax with float4 Vectorization
 __global__ void softmax_kernel(const float* x, float* y, int hidden_size) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
     extern __shared__ float sdata[];
 
+    const float* x_row = x + row * hidden_size;
+    float* y_row = y + row * hidden_size;
+    
+    int vec_size = hidden_size / 4;
+    const float4* x_vec = reinterpret_cast<const float4*>(x_row);
+    float4* y_vec = reinterpret_cast<float4*>(y_row);
+
+    // Phase 1: Find max (vectorized)
     float local_max = -FLT_MAX;
-    for (int i = tid; i < hidden_size; i += blockDim.x) {
-        local_max = fmaxf(local_max, x[row * hidden_size + i]);
+    for (int i = tid; i < vec_size; i += blockDim.x) {
+        float4 v = x_vec[i];
+        local_max = fmaxf(local_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    // Handle remainder
+    for (int i = vec_size * 4 + tid; i < hidden_size; i += blockDim.x) {
+        local_max = fmaxf(local_max, x_row[i]);
     }
     sdata[tid] = local_max;
     __syncthreads();
@@ -382,10 +407,22 @@ __global__ void softmax_kernel(const float* x, float* y, int hidden_size) {
     float max_val = sdata[0];
     __syncthreads();
 
+    // Phase 2: Compute exp and sum (vectorized)
     float local_sum = 0.0f;
-    for (int i = tid; i < hidden_size; i += blockDim.x) {
-        float val = expf(x[row * hidden_size + i] - max_val);
-        y[row * hidden_size + i] = val; 
+    for (int i = tid; i < vec_size; i += blockDim.x) {
+        float4 vx = x_vec[i];
+        float4 vy;
+        vy.x = expf(vx.x - max_val);
+        vy.y = expf(vx.y - max_val);
+        vy.z = expf(vx.z - max_val);
+        vy.w = expf(vx.w - max_val);
+        y_vec[i] = vy;
+        local_sum += vy.x + vy.y + vy.z + vy.w;
+    }
+    // Handle remainder
+    for (int i = vec_size * 4 + tid; i < hidden_size; i += blockDim.x) {
+        float val = expf(x_row[i] - max_val);
+        y_row[i] = val;
         local_sum += val;
     }
     sdata[tid] = local_sum;
@@ -398,8 +435,19 @@ __global__ void softmax_kernel(const float* x, float* y, int hidden_size) {
     float sum_val = sdata[0];
     
     float inv_sum = 1.0f / sum_val;
-    for (int i = tid; i < hidden_size; i += blockDim.x) {
-        y[row * hidden_size + i] *= inv_sum;
+    
+    // Phase 3: Normalize (vectorized)
+    for (int i = tid; i < vec_size; i += blockDim.x) {
+        float4 vy = y_vec[i];
+        vy.x *= inv_sum;
+        vy.y *= inv_sum;
+        vy.z *= inv_sum;
+        vy.w *= inv_sum;
+        y_vec[i] = vy;
+    }
+    // Handle remainder
+    for (int i = vec_size * 4 + tid; i < hidden_size; i += blockDim.x) {
+        y_row[i] *= inv_sum;
     }
 }
 
@@ -445,15 +493,25 @@ __global__ void apply_rope_kernel(float* q, float* k, const float* cos, const fl
 
 __global__ void repeat_kv_kernel(const float* x, float* y, 
                                  int batch, int num_kv_heads, int n_rep, int seq_len, int head_dim) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = (size_t)batch * num_kv_heads * n_rep * seq_len * head_dim;
-    if (idx >= total) return;
+    // Vectorized: each thread processes 4 consecutive elements in head_dim
+    size_t vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int head_dim_vec = head_dim / 4;
+    size_t total_vec = (size_t)batch * num_kv_heads * n_rep * seq_len * head_dim_vec;
     
-    int d = idx % head_dim;
-    size_t rem = idx / head_dim;
-    int s = rem % seq_len, r = (rem / seq_len) % n_rep;
-    int h = (rem / seq_len / n_rep) % num_kv_heads, b = rem / seq_len / n_rep / num_kv_heads;
-    y[idx] = x[((b * num_kv_heads + h) * seq_len + s) * head_dim + d];
+    if (vec_idx >= total_vec) return;
+    
+    int d_vec = vec_idx % head_dim_vec;
+    size_t rem = vec_idx / head_dim_vec;
+    int s = rem % seq_len;
+    rem /= seq_len;  // skip n_rep dimension
+    int h = (rem / n_rep) % num_kv_heads;
+    int b = rem / n_rep / num_kv_heads;
+    
+    size_t src_offset = ((b * num_kv_heads + h) * seq_len + s) * head_dim + d_vec * 4;
+    size_t dst_offset = vec_idx * 4;
+    
+    float4 val = FETCH_FLOAT4(x[src_offset]);
+    STORE_FLOAT4(y[dst_offset], val);
 }
 
 __global__ void causal_conv1d_kernel(const float* x, const float* weight, const float* bias, float* y,
@@ -499,7 +557,7 @@ void mul_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) { VEC_
 void silu(const Tensor& x, Tensor& y, cudaStream_t stream) { VEC_LAUNCH(silu_kernel_vec, x.size(), x.data(), y.data()); }
 
 void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream) {
-    sigmoid_kernel<<<CEIL_DIV(x.size(), 256), 256, 0, stream>>>(x.data(), y.data(), x.size());
+    VEC_LAUNCH(sigmoid_kernel_vec, x.size(), x.data(), y.data());
 }
 
 void softmax(const Tensor& x, Tensor& y, int dim, cudaStream_t stream) {
@@ -535,7 +593,9 @@ void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y, cudaStream_t stream) {
         CHECK_CUDA(cudaMemcpyAsync(y.data(), x.data(), x.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         return;
     }
-    repeat_kv_kernel<<<CEIL_DIV(y.size(), 256), 256, 0, stream>>>(x.data(), y.data(),
+    // Vectorized launch: total elements / 4
+    size_t total_vec = y.size() / 4;
+    repeat_kv_kernel<<<CEIL_DIV(total_vec, 256), 256, 0, stream>>>(x.data(), y.data(),
         x.size(0), x.size(1), n_rep, x.size(2), x.size(3));
 }
 
