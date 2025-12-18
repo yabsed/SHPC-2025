@@ -54,11 +54,6 @@ __device__ inline float warpReduceSum(float val) {
     return val;
 }
 
-// -------------------------------------------------------------------------
-// CUDA Kernels
-// -------------------------------------------------------------------------
-
-// [Kernel 1] Tiled MatMul (C = A * B^T)
 #define TILE_DIM 32
 __global__ void tiled_matmul_kernel(const float* __restrict__ A, 
                                     const float* __restrict__ B, 
@@ -80,7 +75,6 @@ __global__ void tiled_matmul_kernel(const float* __restrict__ A,
         if (row < M && k_idx < K) sA[ty][tx] = A[row * K + k_idx];
         else sA[ty][tx] = 0.0f;
 
-        // Load B^T: sB stores B[col, k]
         if (col < N && k_idy < K) sB[ty][tx] = B[col * K + k_idy]; 
         else sB[ty][tx] = 0.0f;
 
@@ -88,9 +82,6 @@ __global__ void tiled_matmul_kernel(const float* __restrict__ A,
 
         #pragma unroll
         for (int k = 0; k < TILE_DIM; ++k) {
-            // A[row, k] * B[col, k]
-            // sA[ty][k] -> A[row, k]
-            // sB[k][tx] -> B[col, k] (Correct indexing for B^T logic)
             sum += sA[ty][k] * sB[k][tx];
         }
         __syncthreads();
@@ -101,7 +92,6 @@ __global__ void tiled_matmul_kernel(const float* __restrict__ A,
     }
 }
 
-// [Kernel 2] RMSNorm per Head
 __global__ void rms_norm_kernel(const float* __restrict__ input, 
                                 const float* __restrict__ weight, 
                                 float* __restrict__ output, 
@@ -159,10 +149,6 @@ __global__ void rope_transpose_kernel(const float* __restrict__ src,
         // Load cos/sin for Imaginary part index (Required for random inputs)
         float c2 = cos[s * head_dim + d + half_dim];
         float s2 = sin[s * head_dim + d + half_dim];
-        
-        // CPU Ref: 
-        // q[d] = q1*c1 - q2*s1
-        // q[d+half] = q2*c2 + q1*s2
         
         float out_r = x_r * c1 - x_i * s1;
         float out_i = x_i * c2 + x_r * s2;

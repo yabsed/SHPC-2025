@@ -25,39 +25,19 @@ __device__ inline float warpReduceSum(float val) {
     return val;
 }
 
-// -------------------------------------------------------------------------
-// Final Weapon MatMul: 1 Warp computes 8 Output Elements
-// -------------------------------------------------------------------------
-// A: Input Vector [1, K] (Broadcasted across M tokens in grid y)
-// B: Weight Matrix [N, K]
-// C: Output [1, N]
-//
-// Optimization:
-// 1. Load float4 from A ONCE.
-// 2. Compute dot product against 8 different rows of B.
-// 3. Drastically reduces Global Memory traffic for A.
-//
-// Grid X: N / (8 outputs * 4 warps) = N / 32
-// Block: (32 threads, 4 warps)
 __global__ void matmul_1x8_kernel(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C, int M, int N, int K) {
-    int m = blockIdx.y; // Token index
+    int m = blockIdx.y; 
     
-    // blockIdx.x handles chunks of 32 outputs (4 warps * 8 items)
-    // threadIdx.y is warp ID (0..3)
-    // Each warp handles 8 items.
     int n_base = (blockIdx.x * 4 + threadIdx.y) * 8; 
     
-    int lane = threadIdx.x; // 0..31
+    int lane = threadIdx.x; 
 
     if (m < M && n_base < N) {
-        // Registers for 8 accumulators
         float sum0 = 0.0f; float sum1 = 0.0f; float sum2 = 0.0f; float sum3 = 0.0f;
         float sum4 = 0.0f; float sum5 = 0.0f; float sum6 = 0.0f; float sum7 = 0.0f;
         
-        // Pointers
         const float4* A_ptr = (const float4*)(A + m * K);
         
-        // Pre-calculate B pointers to avoid multiply in loop
         const float4* B_ptr0 = (const float4*)(B + (n_base + 0) * K);
         const float4* B_ptr1 = (const float4*)(B + (n_base + 1) * K);
         const float4* B_ptr2 = (const float4*)(B + (n_base + 2) * K);
@@ -69,15 +49,9 @@ __global__ void matmul_1x8_kernel(const float* __restrict__ A, const float* __re
         
         int limit = K / 4;
         
-        // Aggressive Unrolling
         #pragma unroll 4
         for (int k = lane; k < limit; k += 32) {
-            // Load A once (Cached in Register)
             float4 a = A_ptr[k];
-            
-            // Compute 8 independent FMAs
-            // Pipeline: Load B -> FMA -> Load B -> FMA ...
-            // Compiler schedulers love this independence
             
             float4 b;
             
@@ -91,7 +65,6 @@ __global__ void matmul_1x8_kernel(const float* __restrict__ A, const float* __re
             b = B_ptr7[k]; sum7 += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
         }
         
-        // Reduction
         sum0 = warpReduceSum(sum0);
         sum1 = warpReduceSum(sum1);
         sum2 = warpReduceSum(sum2);
@@ -101,10 +74,8 @@ __global__ void matmul_1x8_kernel(const float* __restrict__ A, const float* __re
         sum6 = warpReduceSum(sum6);
         sum7 = warpReduceSum(sum7);
         
-        // Leader writes 8 results
         if (lane == 0) {
             int out_idx = m * N + n_base;
-            // Assuming N is multiple of 8 (6144 and 2048 are), so no boundary check needed for inner Ns
             C[out_idx + 0] = sum0;
             C[out_idx + 1] = sum1;
             C[out_idx + 2] = sum2;
@@ -117,9 +88,6 @@ __global__ void matmul_1x8_kernel(const float* __restrict__ A, const float* __re
     }
 }
 
-// -------------------------------------------------------------------------
-// Fused Conv + Gate Kernel (Minor Cleanup)
-// -------------------------------------------------------------------------
 __global__ void fused_conv_gate_kernel(const float* __restrict__ proj_in, 
                                        const float* __restrict__ conv_weight, 
                                        float* __restrict__ gated_out, 
@@ -137,25 +105,21 @@ __global__ void fused_conv_gate_kernel(const float* __restrict__ proj_in,
         
         float conv_sum = 0.0f;
         
-        // Manual unroll for K=3, optimizing index calculations
-        // Center (k=2)
         {
             float b_val = proj_in[token_base + h];
             float g_val = proj_in[token_base + 2 * hidden + h];
             conv_sum += (b_val * g_val) * conv_weight[h * 3 + 2];
         }
 
-        // Left 1 (k=1)
         if (s >= 1) {
-            int neighbor_base = token_base - (3 * hidden); // Previous token
+            int neighbor_base = token_base - (3 * hidden); 
             float b_val = proj_in[neighbor_base + h];
             float g_val = proj_in[neighbor_base + 2 * hidden + h];
             conv_sum += (b_val * g_val) * conv_weight[h * 3 + 1];
         }
         
-        // Left 2 (k=0)
         if (s >= 2) {
-            int neighbor_base = token_base - (6 * hidden); // 2 tokens back
+            int neighbor_base = token_base - (6 * hidden); 
             float b_val = proj_in[neighbor_base + h];
             float g_val = proj_in[neighbor_base + 2 * hidden + h];
             conv_sum += (b_val * g_val) * conv_weight[h * 3 + 0];
@@ -189,29 +153,18 @@ void conv(float *x, float *conv_weight, float *in_proj_weight, float *out_proj_w
     
     int total_tokens = batch * seq_len;
     CHECK_CUDA(cudaMemcpy(x_gpu, x, total_tokens * hidden_size * sizeof(float), cudaMemcpyHostToDevice));
-
-    // Register Blocked Configuration
-    // Block: (32, 4) -> 4 Warps.
-    // Each Warp computes 8 outputs.
-    // One Block computes 4 * 8 = 32 outputs.
-    // Grid X: (N + 31) / 32
     
     dim3 warp_block(32, 4); 
 
-    // 1. In Projection
-    // N = 3 * hidden_size (6144)
     dim3 grid_proj_in((3 * hidden_size + 31) / 32, total_tokens);
     matmul_1x8_kernel<<<grid_proj_in, warp_block>>>(x_gpu, in_proj_weight_gpu, proj_in_gpu, 
                                                     total_tokens, 3 * hidden_size, hidden_size);
 
-    // 2. Fused Conv
     int threads = 256;
     int blocks = (total_tokens * hidden_size + threads - 1) / threads;
     fused_conv_gate_kernel<<<blocks, threads>>>(proj_in_gpu, conv_weight_gpu, conv_out_gpu, 
                                                 batch, seq_len, hidden_size, kernel_size);
 
-    // 3. Out Projection
-    // N = hidden_size (2048)
     dim3 grid_proj_out((hidden_size + 31) / 32, total_tokens);
     matmul_1x8_kernel<<<grid_proj_out, warp_block>>>(conv_out_gpu, out_proj_weight_gpu, output_gpu, 
                                                      total_tokens, hidden_size, hidden_size);

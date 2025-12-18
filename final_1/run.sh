@@ -1,6 +1,6 @@
 #!/bin/bash
 
-: ${NODES:=4}
+: ${NODES:=2}
 : ${PROCS_PER_NODE:=4}
 
 ulimit -l unlimited

@@ -25,10 +25,10 @@ static float **expert_w1_gpu_ptrs, **expert_w2_gpu_ptrs, **expert_w3_gpu_ptrs;
 static int g_num_experts = 0;
 
 // Scratch buffers
-static float *router_probs_gpu;     // Stores Sigmoid(Gate) [batch*seq, num_experts]
-static float *topk_indices_gpu;     // [batch*seq, k]
-static float *topk_weights_gpu;     // [batch*seq, k]
-static float *expert_intermediate_gpu; // [batch*seq, expert_hidden]
+static float *router_probs_gpu;     
+static float *topk_indices_gpu;    
+static float *topk_weights_gpu;  
+static float *expert_intermediate_gpu; 
 
 // Config
 static const float ROUTED_SCALING_FACTOR = 1.0f;
@@ -51,8 +51,6 @@ __device__ inline float silu_dev(float x) {
 // Kernels
 // -------------------------------------------------------------------------
 
-// 1. Compute Router Probabilities (Sigmoid Only)
-// Note: Bias is NOT added here. It is used only for sorting in the next kernel.
 __global__ void compute_router_probs_kernel(
     const float* __restrict__ x,
     const float* __restrict__ gate,
@@ -76,8 +74,6 @@ __global__ void compute_router_probs_kernel(
     }
 }
 
-// 2. Select Top-K Experts (With Bias) and Normalize
-// Logic: Score = Prob + Bias. Sort by Score. Return Prob as Weight.
 __global__ void topk_select_kernel(
     const float* __restrict__ probs,
     const float* __restrict__ expert_bias,
@@ -93,23 +89,20 @@ __global__ void topk_select_kernel(
     int probs_offset = token_idx * num_experts;
     int out_offset = token_idx * top_k;
 
-    // Local buffers (Assuming num_experts <= 64 for this model)
     float local_probs[64];
     float local_scores[64];
     
     int valid_experts = (num_experts < 64) ? num_experts : 64;
     
-    // Load probs and compute scores
     for(int i=0; i<valid_experts; ++i) {
         float p = probs[probs_offset + i];
         float b = use_bias ? expert_bias[i] : 0.0f;
         local_probs[i] = p;
-        local_scores[i] = p + b; // Selection is based on this
+        local_scores[i] = p + b; 
     }
 
     float sum_weights = 0.0f;
 
-    // Selection Sort (finding Top K)
     for (int k = 0; k < top_k; ++k) {
         float max_score = -1e20f;
         int max_idx = -1;
@@ -121,21 +114,17 @@ __global__ void topk_select_kernel(
             }
         }
 
-        // Save result
         indices[out_offset + k] = (float)max_idx;
         
-        // IMPORTANT: The weight used for calculation is the PROB, not the SCORE.
         float weight = (max_idx != -1) ? local_probs[max_idx] : 0.0f;
         weights[out_offset + k] = weight;
         sum_weights += weight;
 
-        // Mask out
         if (max_idx != -1) {
             local_scores[max_idx] = -1e20f;
         }
     }
 
-    // Normalize and Scale
     if (norm_prob && sum_weights > 1e-6f) {
         float inv_sum = 1.0f / sum_weights;
         for (int k = 0; k < top_k; ++k) {
@@ -148,7 +137,6 @@ __global__ void topk_select_kernel(
     }
 }
 
-// 3. Expert MLP Kernel
 __global__ void moe_expert_mlp_kernel(
     const float* __restrict__ x,
     const float* __restrict__ topk_indices,
@@ -179,13 +167,11 @@ __global__ void moe_expert_mlp_kernel(
         const float* w3 = w3_ptrs[expert_idx];
         const float* w2 = w2_ptrs[expert_idx];
 
-        // Up-Projection: Gate * Up
         for (int i = tid; i < expert_hidden_size; i += blockDim.x) {
             float h1_val = 0.0f;
             float h3_val = 0.0f;
             
             int row_offset = i * hidden_size;
-            // Optimized unroll hint could be added here
             for (int j = 0; j < hidden_size; ++j) {
                 float val = my_x[j];
                 h1_val += val * w1[row_offset + j];
@@ -196,7 +182,6 @@ __global__ void moe_expert_mlp_kernel(
         
         __syncthreads(); 
 
-        // Down-Projection & Accumulate
         for (int i = tid; i < hidden_size; i += blockDim.x) {
             float sum = 0.0f;
             int row_offset = i * expert_hidden_size;
