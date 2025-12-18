@@ -11,6 +11,9 @@ public:
     RMSNorm(const std::string& weight_file);
     void forward(const Tensor& x, Tensor& y, cudaStream_t stream = 0);
     
+    // Accessor for fused operations
+    const Tensor& weight() const { return weight_; }
+    
 private:
     Tensor weight_;
 };
@@ -34,9 +37,13 @@ public:
     void forward(const Tensor& x, Tensor& y);
     void forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce = true);
     
+    // Fused RMSNorm + MLP forward (eliminates intermediate RMSNorm output)
+    void forward_fused_rmsnorm(const Tensor& x, const Tensor& rms_weight, 
+                               Tensor& y, cudaStream_t stream, bool do_allreduce = true);
+    
 private:
-    Tensor w1_;  // up projection
-    Tensor w3_;  // gate projection
+    Tensor w1_;  // gate projection
+    Tensor w3_;  // up projection
     Tensor w2_;  // down projection
 
     // Workspace buffers (reduce per-forward cudaMalloc in MoE expert loop)

@@ -58,6 +58,249 @@ __device__ inline float block_reduce_sum(float val) {
 #define TM 8
 #define TN 8
 
+// ============================================================================
+// Fused RMSNorm + MatMul Transposed Kernel
+// ============================================================================
+// Step 1: Compute inverse RMS for each row (lightweight kernel)
+__global__ void compute_inv_rms_kernel(const float* __restrict__ x, 
+                                       float* __restrict__ inv_rms,
+                                       float eps, int M, int K) {
+    int row = blockIdx.x;
+    if (row >= M) return;
+    
+    int tid = threadIdx.x;
+    extern __shared__ float sdata[];
+    
+    const float* x_row = x + row * K;
+    float sum_sq = 0.0f;
+    
+    // Vectorized accumulation
+    int vec_loop = K / 4;
+    const float4* x_vec = reinterpret_cast<const float4*>(x_row);
+    
+    for (int i = tid; i < vec_loop; i += blockDim.x) {
+        float4 v = x_vec[i];
+        sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    for (int i = vec_loop * 4 + tid; i < K; i += blockDim.x) {
+        float val = x_row[i];
+        sum_sq += val * val;
+    }
+    
+    sdata[tid] = sum_sq;
+    __syncthreads();
+    
+    // Reduction
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    
+    if (tid == 0) {
+        inv_rms[row] = rsqrtf(sdata[0] / K + eps);
+    }
+}
+
+// Step 2: Fused RMSNorm + MatMul Transposed
+// C = (A * inv_rms * weight) × B^T
+// where inv_rms[i] is precomputed per row, weight[k] is RMSNorm weight
+__global__ __launch_bounds__(256)
+void rms_norm_matmul_transposed_kernel(const float* __restrict__ A,
+                                       const float* __restrict__ B,
+                                       const float* __restrict__ inv_rms,
+                                       const float* __restrict__ rms_weight,
+                                       float* __restrict__ C,
+                                       int M, int K, int N) {
+    // Shared memory with double buffering
+    __shared__ float As[2][BK][BM];
+    __shared__ float Bs[2][BK][BN];
+    // Cache inv_rms for rows in this block
+    __shared__ float inv_rms_cache[BM];
+
+    float accum[TM][TN] = {0.0f};
+
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+
+    int A_row_base = by * BM;
+    int B_row_base = bx * BN;
+
+    // Load inv_rms for this block's rows
+    if (tid < BM) {
+        int g_r = A_row_base + tid;
+        inv_rms_cache[tid] = (g_r < M) ? inv_rms[g_r] : 0.0f;
+    }
+    __syncthreads();
+
+    int write_idx = 0;
+    int read_idx = 0;
+
+    int t_row = tid / 2;
+    int t_col = (tid % 2) * 8;
+
+    // Load first tile with RMSNorm applied
+    {
+        int row = t_row;
+        int col = t_col;
+        int g_r = A_row_base + row;
+        int g_c = col;
+
+        if (g_r < M && g_c + 7 < K) {
+            float scale = inv_rms_cache[row];
+            float4 v1 = reinterpret_cast<const float4*>(&A[g_r * K + g_c])[0];
+            float4 v2 = reinterpret_cast<const float4*>(&A[g_r * K + g_c + 4])[0];
+            float4 w1 = reinterpret_cast<const float4*>(&rms_weight[g_c])[0];
+            float4 w2 = reinterpret_cast<const float4*>(&rms_weight[g_c + 4])[0];
+            // Apply RMSNorm: x * inv_rms * weight
+            As[0][col + 0][row] = v1.x * scale * w1.x;
+            As[0][col + 1][row] = v1.y * scale * w1.y;
+            As[0][col + 2][row] = v1.z * scale * w1.z;
+            As[0][col + 3][row] = v1.w * scale * w1.w;
+            As[0][col + 4][row] = v2.x * scale * w2.x;
+            As[0][col + 5][row] = v2.y * scale * w2.y;
+            As[0][col + 6][row] = v2.z * scale * w2.z;
+            As[0][col + 7][row] = v2.w * scale * w2.w;
+        } else if (g_r < M) {
+            float scale = inv_rms_cache[row];
+            for (int i = 0; i < 8; ++i) {
+                int gc = g_c + i;
+                As[0][col + i][row] = (gc < K) ? A[g_r * K + gc] * scale * rms_weight[gc] : 0.0f;
+            }
+        } else {
+            for (int i = 0; i < 8; ++i) As[0][col + i][row] = 0.0f;
+        }
+
+        int g_n = B_row_base + row;
+        int g_k = col;
+        if (g_n < N && g_k + 7 < K) {
+            float4 v1 = reinterpret_cast<const float4*>(&B[g_n * K + g_k])[0];
+            float4 v2 = reinterpret_cast<const float4*>(&B[g_n * K + g_k + 4])[0];
+            Bs[0][col + 0][row] = v1.x; Bs[0][col + 1][row] = v1.y;
+            Bs[0][col + 2][row] = v1.z; Bs[0][col + 3][row] = v1.w;
+            Bs[0][col + 4][row] = v2.x; Bs[0][col + 5][row] = v2.y;
+            Bs[0][col + 6][row] = v2.z; Bs[0][col + 7][row] = v2.w;
+        } else if (g_n < N) {
+            for (int i = 0; i < 8; ++i) {
+                int gk = g_k + i;
+                Bs[0][col + i][row] = (gk < K) ? B[g_n * K + gk] : 0.0f;
+            }
+        } else {
+            for (int i = 0; i < 8; ++i) Bs[0][col + i][row] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // Main loop
+    for (int k = BK; k < K; k += BK) {
+        write_idx = 1 - read_idx;
+
+        #pragma unroll
+        for (int kk = 0; kk < BK; ++kk) {
+            #pragma unroll
+            for (int r = 0; r < TM; ++r) {
+                #pragma unroll
+                for (int c = 0; c < TN; ++c) {
+                    accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
+                                   Bs[read_idx][kk][threadIdx.x * TN + c];
+                }
+            }
+        }
+
+        // Load next A tile with RMSNorm
+        {
+            int row = t_row;
+            int col = t_col;
+            int g_r = A_row_base + row;
+            int g_c = k + col;
+
+            if (g_r < M && g_c + 7 < K) {
+                float scale = inv_rms_cache[row];
+                float4 v1 = reinterpret_cast<const float4*>(&A[g_r * K + g_c])[0];
+                float4 v2 = reinterpret_cast<const float4*>(&A[g_r * K + g_c + 4])[0];
+                float4 w1 = reinterpret_cast<const float4*>(&rms_weight[g_c])[0];
+                float4 w2 = reinterpret_cast<const float4*>(&rms_weight[g_c + 4])[0];
+                As[write_idx][col + 0][row] = v1.x * scale * w1.x;
+                As[write_idx][col + 1][row] = v1.y * scale * w1.y;
+                As[write_idx][col + 2][row] = v1.z * scale * w1.z;
+                As[write_idx][col + 3][row] = v1.w * scale * w1.w;
+                As[write_idx][col + 4][row] = v2.x * scale * w2.x;
+                As[write_idx][col + 5][row] = v2.y * scale * w2.y;
+                As[write_idx][col + 6][row] = v2.z * scale * w2.z;
+                As[write_idx][col + 7][row] = v2.w * scale * w2.w;
+            } else if (g_r < M) {
+                float scale = inv_rms_cache[row];
+                for (int i = 0; i < 8; ++i) {
+                    int gc = g_c + i;
+                    As[write_idx][col + i][row] = (gc < K) ? A[g_r * K + gc] * scale * rms_weight[gc] : 0.0f;
+                }
+            } else {
+                for (int i = 0; i < 8; ++i) As[write_idx][col + i][row] = 0.0f;
+            }
+        }
+
+        // Load next B tile
+        {
+            int row = t_row;
+            int col = t_col;
+            int g_n = B_row_base + row;
+            int g_k = k + col;
+
+            if (g_n < N && g_k + 7 < K) {
+                float4 v1 = reinterpret_cast<const float4*>(&B[g_n * K + g_k])[0];
+                float4 v2 = reinterpret_cast<const float4*>(&B[g_n * K + g_k + 4])[0];
+                Bs[write_idx][col + 0][row] = v1.x; Bs[write_idx][col + 1][row] = v1.y;
+                Bs[write_idx][col + 2][row] = v1.z; Bs[write_idx][col + 3][row] = v1.w;
+                Bs[write_idx][col + 4][row] = v2.x; Bs[write_idx][col + 5][row] = v2.y;
+                Bs[write_idx][col + 6][row] = v2.z; Bs[write_idx][col + 7][row] = v2.w;
+            } else if (g_n < N) {
+                for (int i = 0; i < 8; ++i) {
+                    int gk = g_k + i;
+                    Bs[write_idx][col + i][row] = (gk < K) ? B[g_n * K + gk] : 0.0f;
+                }
+            } else {
+                for (int i = 0; i < 8; ++i) Bs[write_idx][col + i][row] = 0.0f;
+            }
+        }
+
+        __syncthreads();
+        read_idx = write_idx;
+    }
+
+    // Process last tile
+    #pragma unroll
+    for (int kk = 0; kk < BK; ++kk) {
+        #pragma unroll
+        for (int r = 0; r < TM; ++r) {
+            #pragma unroll
+            for (int c = 0; c < TN; ++c) {
+                accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
+                               Bs[read_idx][kk][threadIdx.x * TN + c];
+            }
+        }
+    }
+
+    // Write results
+    int g_row_start = by * BM + threadIdx.y * TM;
+    int g_col_start = bx * BN + threadIdx.x * TN;
+
+    #pragma unroll
+    for (int r = 0; r < TM; ++r) {
+        #pragma unroll
+        for (int c = 0; c < TN; ++c) {
+            int g_r = g_row_start + r;
+            int g_c = g_col_start + c;
+            if (g_r < M && g_c < N) {
+                C[g_r * N + g_c] = accum[r][c];
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Original MatMul Transposed (without RMSNorm fusion)
+// ============================================================================
+
 __global__ __launch_bounds__(256)
 void matmul_transposed_tiled_kernel(const float* __restrict__ A,
                                     const float* __restrict__ B,
@@ -300,6 +543,32 @@ __global__ void silu_kernel_vec(const float* x, float* y, size_t n) {
             vx.x / (1.0f + expf(-vx.x)), vx.y / (1.0f + expf(-vx.y)),
             vx.z / (1.0f + expf(-vx.z)), vx.w / (1.0f + expf(-vx.w))));
     } else for (int i = idx; i < n && i < idx + 4; i++) y[i] = x[i] / (1.0f + expf(-x[i]));
+}
+
+// ============================================================================
+// Fused Kernels for Reduced Memory Bandwidth
+// ============================================================================
+
+// Fused SiLU + Element-wise Multiply: out = silu(gate) * up
+// Eliminates intermediate storage for silu result
+__global__ void silu_mul_kernel_vec(const float* gate, const float* up, float* out, size_t n) {
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        float4 vgate = FETCH_FLOAT4(gate[idx]);
+        float4 vup = FETCH_FLOAT4(up[idx]);
+        float4 vout;
+        // SiLU(x) = x * sigmoid(x) = x / (1 + exp(-x))
+        vout.x = (vgate.x / (1.0f + expf(-vgate.x))) * vup.x;
+        vout.y = (vgate.y / (1.0f + expf(-vgate.y))) * vup.y;
+        vout.z = (vgate.z / (1.0f + expf(-vgate.z))) * vup.z;
+        vout.w = (vgate.w / (1.0f + expf(-vgate.w))) * vup.w;
+        STORE_FLOAT4(out[idx], vout);
+    } else {
+        for (int i = idx; i < n && i < idx + 4; i++) {
+            float g = gate[i];
+            out[i] = (g / (1.0f + expf(-g))) * up[i];
+        }
+    }
 }
 
 __global__ void sigmoid_kernel_vec(const float* x, float* y, size_t n) {
@@ -547,6 +816,45 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t
     CHECK_CUDA(cudaGetLastError());
 }
 
+// Fused RMSNorm + MatMul Transposed: C = RMSNorm(A, weight, eps) × B^T
+// Eliminates intermediate RMSNorm output buffer
+void rms_norm_matmul_transposed(const Tensor& a, const Tensor& b, 
+                                 const Tensor& rms_weight, float eps,
+                                 Tensor& c, float* inv_rms_buffer, cudaStream_t stream) {
+    int M = a.size(0), K = a.size(1), N = b.size(0);
+    
+    // Step 1: Compute inverse RMS for each row
+    int threads = std::min(256, (K <= 256 ? 256 : K <= 512 ? 512 : 1024));
+    compute_inv_rms_kernel<<<M, threads, threads * sizeof(float), stream>>>(
+        a.data(), inv_rms_buffer, eps, M, K);
+    
+    // Step 2: Fused RMSNorm + MatMul
+    dim3 block(16, 16), grid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
+    rms_norm_matmul_transposed_kernel<<<grid, block, 0, stream>>>(
+        a.data(), b.data(), inv_rms_buffer, rms_weight.data(), c.data(), M, K, N);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+// Compute only inv_rms (for reuse across multiple matmuls)
+void compute_inv_rms(const Tensor& a, float eps, float* inv_rms_buffer, cudaStream_t stream) {
+    int M = a.size(0), K = a.size(1);
+    int threads = std::min(256, (K <= 256 ? 256 : K <= 512 ? 512 : 1024));
+    compute_inv_rms_kernel<<<M, threads, threads * sizeof(float), stream>>>(
+        a.data(), inv_rms_buffer, eps, M, K);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+// MatMul with precomputed inv_rms: C = (A * inv_rms * weight) × B^T
+void matmul_transposed_with_rms(const Tensor& a, const Tensor& b,
+                                 const float* inv_rms_buffer, const Tensor& rms_weight,
+                                 Tensor& c, cudaStream_t stream) {
+    int M = a.size(0), K = a.size(1), N = b.size(0);
+    dim3 block(16, 16), grid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
+    rms_norm_matmul_transposed_kernel<<<grid, block, 0, stream>>>(
+        a.data(), b.data(), inv_rms_buffer, rms_weight.data(), c.data(), M, K, N);
+    CHECK_CUDA(cudaGetLastError());
+}
+
 #define VEC_LAUNCH(kernel, n, ...) \
     kernel<<<CEIL_DIV(CEIL_DIV(n, 4), 256), 256, 0, stream>>>(__VA_ARGS__, n)
 
@@ -555,6 +863,11 @@ void add_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) { VEC_
 void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(mul_kernel_vec, a.size(), a.data(), b.data(), c.data()); }
 void mul_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) { VEC_LAUNCH(mul_scalar_kernel_vec, a.size(), a.data(), b, c.data()); }
 void silu(const Tensor& x, Tensor& y, cudaStream_t stream) { VEC_LAUNCH(silu_kernel_vec, x.size(), x.data(), y.data()); }
+
+// Fused SiLU + Mul: out = silu(gate) * up
+void silu_mul(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream) {
+    VEC_LAUNCH(silu_mul_kernel_vec, gate.size(), gate.data(), up.data(), out.data());
+}
 
 void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream) {
     VEC_LAUNCH(sigmoid_kernel_vec, x.size(), x.data(), y.data());

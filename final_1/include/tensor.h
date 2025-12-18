@@ -107,6 +107,15 @@ namespace tensor_ops {
     void matmul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0);
     void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0); // c = a @ b^T
     
+    // Fused operations (reduced memory bandwidth)
+    void rms_norm_matmul_transposed(const Tensor& a, const Tensor& b, 
+                                     const Tensor& rms_weight, float eps,
+                                     Tensor& c, float* inv_rms_buffer, cudaStream_t stream = 0); // c = RMSNorm(a) @ b^T
+    void compute_inv_rms(const Tensor& a, float eps, float* inv_rms_buffer, cudaStream_t stream = 0);
+    void matmul_transposed_with_rms(const Tensor& a, const Tensor& b,
+                                     const float* inv_rms_buffer, const Tensor& rms_weight,
+                                     Tensor& c, cudaStream_t stream = 0); // c = (a * inv_rms * weight) @ b^T
+    
     // Element-wise operations
     void add(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0);
     void add_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream = 0);
@@ -117,6 +126,9 @@ namespace tensor_ops {
     void silu(const Tensor& x, Tensor& y, cudaStream_t stream = 0); // SiLU(x) = x * sigmoid(x)
     void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream = 0);
     void softmax(const Tensor& x, Tensor& y, int dim, cudaStream_t stream = 0);
+    
+    // Fused operations (reduced memory bandwidth)
+    void silu_mul(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream = 0); // out = silu(gate) * up
     
     // Normalization
     void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y, cudaStream_t stream = 0);

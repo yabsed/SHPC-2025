@@ -781,7 +781,6 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allre
     // Use static thread_local buffers instead of class members to prevent race conditions 
     // when multiple OpenMP threads call forward() on the same MLP object.
     static thread_local Tensor tls_gate_storage;
-    static thread_local Tensor tls_gate_silu_storage;
     static thread_local Tensor tls_up_storage;
     static thread_local Tensor tls_hidden_storage;
     static thread_local Tensor tls_y_storage;
@@ -794,7 +793,6 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allre
     };
 
     ensure_size(tls_gate_storage, num_tokens, intermediate_size_local);
-    ensure_size(tls_gate_silu_storage, num_tokens, intermediate_size_local);
     ensure_size(tls_up_storage, num_tokens, intermediate_size_local);
     ensure_size(tls_hidden_storage, num_tokens, intermediate_size_local);
     ensure_size(tls_y_storage, num_tokens, hidden_size);
@@ -803,14 +801,12 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allre
     Tensor gate({num_tokens, intermediate_size_local}, tls_gate_storage.data(), false);
     tensor_ops::matmul_transposed(x_flat, w1_, gate, stream);
     
-    Tensor gate_silu({num_tokens, intermediate_size_local}, tls_gate_silu_storage.data(), false);
-    tensor_ops::silu(gate, gate_silu, stream);
-    
     Tensor up({num_tokens, intermediate_size_local}, tls_up_storage.data(), false);
     tensor_ops::matmul_transposed(x_flat, w3_, up, stream);
     
+    // Fused SiLU + Mul: hidden = silu(gate) * up (eliminates intermediate buffer)
     Tensor hidden({num_tokens, intermediate_size_local}, tls_hidden_storage.data(), false);
-    tensor_ops::mul(gate_silu, up, hidden, stream);
+    tensor_ops::silu_mul(gate, up, hidden, stream);
     
     // 2. Row Parallel Part (W2)
     Tensor y_flat({num_tokens, hidden_size}, tls_y_storage.data(), false);
@@ -825,6 +821,81 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allre
         y = Tensor(x.shape());
     }
 
+    CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(), y.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+}
+
+// Fused RMSNorm + MLP forward: eliminates intermediate RMSNorm output buffer
+void MLP::forward_fused_rmsnorm(const Tensor& x, const Tensor& rms_weight, 
+                                 Tensor& y, cudaStream_t stream, bool do_allreduce) {
+    size_t num_tokens;
+    size_t hidden_size;
+    
+    if (x.ndim() == 3) {
+        num_tokens = x.size(0) * x.size(1);
+        hidden_size = x.size(2);
+    } else {
+        num_tokens = x.size(0);
+        hidden_size = x.size(1);
+    }
+    
+    size_t intermediate_size_local = w1_.size(0);
+    
+    Tensor x_flat = (x.ndim() == 3) ? x.view({num_tokens, hidden_size}) : x;
+    
+    // Thread-local buffers
+    static thread_local Tensor tls_gate_storage;
+    static thread_local Tensor tls_up_storage;
+    static thread_local Tensor tls_hidden_storage;
+    static thread_local Tensor tls_y_storage;
+    static thread_local float* tls_inv_rms_buffer = nullptr;
+    static thread_local size_t tls_inv_rms_capacity = 0;
+    
+    auto ensure_size = [](Tensor& t, size_t rows, size_t cols) {
+        if (t.size() == 0 || t.size(0) < rows || t.size(1) != cols) {
+            t = Tensor({rows, cols});
+        }
+    };
+    
+    ensure_size(tls_gate_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_up_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_hidden_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_y_storage, num_tokens, hidden_size);
+    
+    // Ensure inv_rms buffer capacity
+    if (tls_inv_rms_buffer == nullptr || tls_inv_rms_capacity < num_tokens) {
+        if (tls_inv_rms_buffer) cudaFree(tls_inv_rms_buffer);
+        CHECK_CUDA(cudaMalloc(&tls_inv_rms_buffer, num_tokens * sizeof(float)));
+        tls_inv_rms_capacity = num_tokens;
+    }
+    
+    // Step 1: Compute inv_rms ONCE for all tokens
+    tensor_ops::compute_inv_rms(x_flat, RMS_NORM_EPS, tls_inv_rms_buffer, stream);
+    
+    // Step 2: Fused RMSNorm + W1 (gate projection) using precomputed inv_rms
+    Tensor gate({num_tokens, intermediate_size_local}, tls_gate_storage.data(), false);
+    tensor_ops::matmul_transposed_with_rms(x_flat, w1_, tls_inv_rms_buffer, rms_weight, gate, stream);
+    
+    // Step 3: Fused RMSNorm + W3 (up projection) reusing same inv_rms
+    Tensor up({num_tokens, intermediate_size_local}, tls_up_storage.data(), false);
+    tensor_ops::matmul_transposed_with_rms(x_flat, w3_, tls_inv_rms_buffer, rms_weight, up, stream);
+    
+    // Step 4: Fused SiLU + Mul
+    Tensor hidden({num_tokens, intermediate_size_local}, tls_hidden_storage.data(), false);
+    tensor_ops::silu_mul(gate, up, hidden, stream);
+    
+    // Step 5: W2 (down projection) - no RMSNorm needed here
+    Tensor y_flat({num_tokens, hidden_size}, tls_y_storage.data(), false);
+    tensor_ops::matmul_transposed(hidden, w2_, y_flat, stream);
+    
+    // Step 6: All Reduce
+    if (do_allreduce) {
+        tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_, stream);
+    }
+    
+    if (y.size() == 0) {
+        y = Tensor(x.shape());
+    }
+    
     CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(), y.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 }
 
@@ -1345,15 +1416,17 @@ void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin
     Tensor hidden_states(x.shape());
     tensor_ops::add(x, attn_output, hidden_states, stream);
     
-    Tensor normed_hidden(x.shape());
-    post_attention_layernorm_->forward(hidden_states, normed_hidden, stream);
-    
     Tensor ffn_output;
     if (moe_block_) {
+        // MoE: still need explicit RMSNorm first (MoE routing depends on normalized input)
+        Tensor normed_hidden(x.shape());
+        post_attention_layernorm_->forward(hidden_states, normed_hidden, stream);
         Tensor router_logits;
         moe_block_->forward(normed_hidden, ffn_output, router_logits, stream);
     } else {
-        dense_mlp_->forward(normed_hidden, ffn_output, stream);
+        // Dense MLP: use fused RMSNorm + MLP (eliminates intermediate buffer)
+        dense_mlp_->forward_fused_rmsnorm(hidden_states, post_attention_layernorm_->weight(), 
+                                          ffn_output, stream);
     }
     
     tensor_ops::add(hidden_states, ffn_output, output, stream);
