@@ -6,6 +6,7 @@
 ulimit -l unlimited
 ulimit -s unlimited
 
+export LFM_PROFILE=1
 export UCX_TLS=rc,ud,sm,self
 export UCX_NET_DEVICES=mlx5_0:1
 

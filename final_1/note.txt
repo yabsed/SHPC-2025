@@ -58,3 +58,12 @@ GPU 2 -> GPU 3 : P2P Access NOT Available (NO)
 GPU 3 -> GPU 0 : P2P Access NOT Available (NO)
 GPU 3 -> GPU 1 : P2P Access NOT Available (NO)
 GPU 3 -> GPU 2 : P2P Access NOT Available (NO)
+
+
+
+==== LFM_PROFILE: tensor_allreduce_sum() breakdown (TP group) ====
+calls(sum over TP)=120, bytes(sum over TP)=1006632960 (0.938 GiB)
+D2H avg=0.531476 s (max=0.624789 s)
+MPI avg=0.231319 s (max=0.340917 s)
+H2D avg=0.021387 s (max=0.021453 s)
+===============================================================

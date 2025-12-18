@@ -3,6 +3,7 @@
 #include <omp.h> // [OpenMP] 헤더 추가
 
 #include "model.h"
+#include "profiler.h"
 #include <iostream>
 #include <fstream>
 #include <chrono>
@@ -182,7 +183,8 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "No CUDA devices found on rank %d\n", mpi_rank);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
-    CHECK_CUDA(cudaSetDevice(local_rank % device_count));
+    const int assigned_device = local_rank % device_count;
+    CHECK_CUDA(cudaSetDevice(assigned_device));
 
     int tp_rank = 0, tp_size = 1;
     MPI_Comm_rank(g_tp_comm, &tp_rank);
@@ -198,6 +200,10 @@ int main(int argc, char* argv[]) {
     fflush(stdout);
 
     parse_args(argc, argv);
+
+    if (lfm_prof::enabled()) {
+        lfm_profile_reset();
+    }
     
     // Configuration
     std::string model_file = "/mnt/ramdisk/model.bin";
@@ -343,9 +349,11 @@ int main(int argc, char* argv[]) {
     // All ranks on the same node cooperate (TP) on the samples assigned to that node.
     // Use a single batched forward to exploit num_samples >> 1.
     if (local_num_samples > 0) {
+        const bool prof = lfm_prof::enabled();
+
         // Register inputs_buffer for async copy if needed
         if (mpi_rank != 0) {
-            cudaHostRegister(inputs_buffer.data(), inputs_buffer.size() * sizeof(int), cudaHostRegisterDefault);
+            CHECK_CUDA(cudaHostRegister(inputs_buffer.data(), inputs_buffer.size() * sizeof(int), cudaHostRegisterDefault));
         }
 
         // Create streams
@@ -365,14 +373,52 @@ int main(int argc, char* argv[]) {
         // CPU가 AllReduce 등 동기화로 멈추는 동안 다른 스레드가 다음 배치를 실행할 수 있게 함.
         omp_set_num_threads(n_streams);
 
+        struct IterProfile {
+            cudaEvent_t e0 = nullptr;
+            cudaEvent_t e1 = nullptr;
+            cudaEvent_t e2 = nullptr;
+            cudaEvent_t e3 = nullptr;
+            int stream_idx = -1;
+            int batch = 0;
+            size_t h2d_bytes = 0;
+            size_t d2h_bytes = 0;
+            double cpu_forward_s = 0.0; // includes MPI blocking inside forward_batch
+        };
+
+        const int step_count = (local_num_samples + micro_batch_size - 1) / micro_batch_size;
+        const bool enable_detail = prof && (step_count <= lfm_prof::max_detail_steps());
+        std::vector<IterProfile> iters;
+        if (enable_detail) {
+            iters.resize(step_count);
+            for (int s = 0; s < step_count; s++) {
+                CHECK_CUDA(cudaEventCreate(&iters[s].e0));
+                CHECK_CUDA(cudaEventCreate(&iters[s].e1));
+                CHECK_CUDA(cudaEventCreate(&iters[s].e2));
+                CHECK_CUDA(cudaEventCreate(&iters[s].e3));
+            }
+        }
+
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < local_num_samples; i += micro_batch_size) {
+            // Each OpenMP worker thread must set the CUDA device before using streams.
+            // Otherwise, CUDA may treat stream handles as invalid (cudaErrorInvalidResourceHandle).
+            CHECK_CUDA(cudaSetDevice(assigned_device));
+
             // [OpenMP] 스레드 번호를 통해 고유한 스트림 사용 (0 또는 1)
             int stream_idx = omp_get_thread_num(); 
             
             int current_batch = std::min(micro_batch_size, local_num_samples - i);
             size_t current_offset = (size_t)i * (size_t)seq_length;
             size_t current_size = (size_t)current_batch * (size_t)seq_length;
+
+            const int step = i / micro_batch_size;
+            if (enable_detail) {
+                iters[step].stream_idx = stream_idx;
+                iters[step].batch = current_batch;
+                iters[step].h2d_bytes = current_size * sizeof(int);
+                iters[step].d2h_bytes = (node_rank == 0) ? ((size_t)current_batch * (size_t)VOCAB_SIZE * sizeof(float)) : 0;
+                CHECK_CUDA(cudaEventRecord(iters[step].e0, streams[stream_idx]));
+            }
 
             // 1. H2D Copy (Async)
             CHECK_CUDA(cudaMemcpyAsync(d_input_ids + current_offset,
@@ -381,14 +427,27 @@ int main(int argc, char* argv[]) {
                                       cudaMemcpyHostToDevice,
                                       streams[stream_idx]));
 
+            if (enable_detail) {
+                CHECK_CUDA(cudaEventRecord(iters[step].e1, streams[stream_idx]));
+            }
+
             // 2. Compute (Async)
             // 내부에서 AllReduce로 인해 CPU가 블로킹되더라도, OpenMP의 다른 스레드는 
             // 자신의 반복분(Iteration)을 수행하므로 GPU는 멈추지 않고 계속 일할 수 있음.
-            model.forward_batch(d_input_ids + current_offset, 
-                               (size_t)current_batch, 
-                               (size_t)seq_length, 
-                               stream_logits[stream_idx], 
+            double cpu_t0 = 0.0;
+            if (enable_detail) cpu_t0 = get_time();
+
+            model.forward_batch(d_input_ids + current_offset,
+                               (size_t)current_batch,
+                               (size_t)seq_length,
+                               stream_logits[stream_idx],
                                streams[stream_idx]);
+
+            if (enable_detail) {
+                double cpu_t1 = get_time();
+                iters[step].cpu_forward_s = cpu_t1 - cpu_t0;
+                CHECK_CUDA(cudaEventRecord(iters[step].e2, streams[stream_idx]));
+            }
 
             // 3. D2H Copy (Async)
             if (node_rank == 0) {
@@ -398,6 +457,10 @@ int main(int argc, char* argv[]) {
                                           cudaMemcpyDeviceToHost,
                                           streams[stream_idx]));
             }
+
+            if (enable_detail) {
+                CHECK_CUDA(cudaEventRecord(iters[step].e3, streams[stream_idx]));
+            }
         }
 
         // Synchronize and cleanup
@@ -405,11 +468,63 @@ int main(int argc, char* argv[]) {
             CHECK_CUDA(cudaStreamSynchronize(streams[i]));
             CHECK_CUDA(cudaStreamDestroy(streams[i]));
         }
+
+        if (enable_detail && mpi_rank == 0) {
+            double sum_h2d_ms = 0.0, sum_compute_ms = 0.0, sum_d2h_ms = 0.0, sum_total_ms = 0.0;
+            double sum_cpu_forward_s = 0.0;
+            size_t sum_h2d_bytes = 0, sum_d2h_bytes = 0;
+
+            for (int s = 0; s < step_count; s++) {
+                float h2d_ms = 0.0f, compute_ms = 0.0f, d2h_ms = 0.0f, total_ms = 0.0f;
+                CHECK_CUDA(cudaEventElapsedTime(&h2d_ms, iters[s].e0, iters[s].e1));
+                CHECK_CUDA(cudaEventElapsedTime(&compute_ms, iters[s].e1, iters[s].e2));
+                CHECK_CUDA(cudaEventElapsedTime(&d2h_ms, iters[s].e2, iters[s].e3));
+                CHECK_CUDA(cudaEventElapsedTime(&total_ms, iters[s].e0, iters[s].e3));
+
+                sum_h2d_ms += (double)h2d_ms;
+                sum_compute_ms += (double)compute_ms;
+                sum_d2h_ms += (double)d2h_ms;
+                sum_total_ms += (double)total_ms;
+                sum_cpu_forward_s += iters[s].cpu_forward_s;
+                sum_h2d_bytes += iters[s].h2d_bytes;
+                sum_d2h_bytes += iters[s].d2h_bytes;
+            }
+
+            fprintf(stdout, "\n==== LFM_PROFILE: micro-batch pipeline (rank0) ====\n");
+            fprintf(stdout, "micro_batch_size=%d, steps=%d, streams=%d\n", micro_batch_size, step_count, n_streams);
+            fprintf(stdout, "GPU stream time sums: H2D=%0.3f ms, compute=%0.3f ms, D2H=%0.3f ms, total=%0.3f ms\n",
+                    sum_h2d_ms, sum_compute_ms, sum_d2h_ms, sum_total_ms);
+            fprintf(stdout, "CPU walltime sum around forward_batch()=%0.6f s (includes MPI blocking)\n", sum_cpu_forward_s);
+
+            const double h2d_bw = (sum_h2d_ms > 0.0) ? ((double)sum_h2d_bytes / (1024.0 * 1024.0 * 1024.0)) / (sum_h2d_ms / 1e3) : 0.0;
+            const double d2h_bw = (sum_d2h_ms > 0.0) ? ((double)sum_d2h_bytes / (1024.0 * 1024.0 * 1024.0)) / (sum_d2h_ms / 1e3) : 0.0;
+            fprintf(stdout, "H2D bytes=%zu (%.3f GiB), effective BW=%0.3f GiB/s\n",
+                    sum_h2d_bytes, (double)sum_h2d_bytes / (1024.0 * 1024.0 * 1024.0), h2d_bw);
+            fprintf(stdout, "D2H bytes=%zu (%.3f GiB), effective BW=%0.3f GiB/s\n",
+                    sum_d2h_bytes, (double)sum_d2h_bytes / (1024.0 * 1024.0 * 1024.0), d2h_bw);
+            fprintf(stdout, "==================================================\n\n");
+            fflush(stdout);
+        } else if (prof && mpi_rank == 0) {
+            fprintf(stdout,
+                    "\n==== LFM_PROFILE: micro-batch detail skipped (rank0) ====\n"
+                    "steps=%d exceeds LFM_PROFILE_MAX_STEPS=%d; set env to increase if needed.\n"
+                    "========================================================\n\n",
+                    step_count, lfm_prof::max_detail_steps());
+        }
+
+        if (enable_detail) {
+            for (int s = 0; s < step_count; s++) {
+                CHECK_CUDA(cudaEventDestroy(iters[s].e0));
+                CHECK_CUDA(cudaEventDestroy(iters[s].e1));
+                CHECK_CUDA(cudaEventDestroy(iters[s].e2));
+                CHECK_CUDA(cudaEventDestroy(iters[s].e3));
+            }
+        }
         
         CHECK_CUDA(cudaFree(d_input_ids));
         
         if (mpi_rank != 0) {
-            cudaHostUnregister(inputs_buffer.data());
+            CHECK_CUDA(cudaHostUnregister(inputs_buffer.data()));
         }
     }
 
@@ -460,6 +575,11 @@ int main(int argc, char* argv[]) {
         fprintf(stdout, "Elapsed time (max over nodes): %lf (sec)\n", max_elapsed);
         fprintf(stdout, "Throughput: %lf (samples/sec)\n\n",
                 num_samples / max_elapsed);
+    }
+
+    // Print allreduce breakdown (prints from world rank 0 only)
+    if (lfm_prof::enabled()) {
+        lfm_profile_dump(mpi_rank);
     }
 
     ////////////////////////////////////////////////////////////////////

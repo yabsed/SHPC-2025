@@ -13,8 +13,82 @@
 #include <cub/cub.cuh>
 #include <cmath>
 #include <vector>
+#include <atomic>
+#include <ctime>
+
+#include "profiler.h"
 
 extern MPI_Comm g_tp_comm;
+
+namespace {
+
+static inline long long now_ns_monotonic() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+}
+
+// Allreduce profiling (host-staged) statistics
+static std::atomic<long long> g_ar_calls{0};
+static std::atomic<long long> g_ar_bytes{0};
+static std::atomic<long long> g_ar_d2h_ns{0};
+static std::atomic<long long> g_ar_mpi_ns{0};
+static std::atomic<long long> g_ar_h2d_ns{0};
+
+} // namespace
+
+void lfm_profile_reset() {
+    g_ar_calls.store(0, std::memory_order_relaxed);
+    g_ar_bytes.store(0, std::memory_order_relaxed);
+    g_ar_d2h_ns.store(0, std::memory_order_relaxed);
+    g_ar_mpi_ns.store(0, std::memory_order_relaxed);
+    g_ar_h2d_ns.store(0, std::memory_order_relaxed);
+}
+
+void lfm_profile_dump(int world_rank) {
+    if (!lfm_prof::enabled()) return;
+
+    int tp_rank = 0;
+    int tp_size = 1;
+    MPI_Comm_rank(g_tp_comm, &tp_rank);
+    MPI_Comm_size(g_tp_comm, &tp_size);
+
+    const long long calls = g_ar_calls.load(std::memory_order_relaxed);
+    const long long bytes = g_ar_bytes.load(std::memory_order_relaxed);
+    const long long d2h_ns = g_ar_d2h_ns.load(std::memory_order_relaxed);
+    const long long mpi_ns = g_ar_mpi_ns.load(std::memory_order_relaxed);
+    const long long h2d_ns = g_ar_h2d_ns.load(std::memory_order_relaxed);
+
+    long long calls_sum = 0, bytes_sum = 0;
+    long long d2h_sum = 0, mpi_sum = 0, h2d_sum = 0;
+    long long d2h_max = 0, mpi_max = 0, h2d_max = 0;
+
+    MPI_Reduce(&calls, &calls_sum, 1, MPI_LONG_LONG, MPI_SUM, 0, g_tp_comm);
+    MPI_Reduce(&bytes, &bytes_sum, 1, MPI_LONG_LONG, MPI_SUM, 0, g_tp_comm);
+    MPI_Reduce(&d2h_ns, &d2h_sum, 1, MPI_LONG_LONG, MPI_SUM, 0, g_tp_comm);
+    MPI_Reduce(&mpi_ns, &mpi_sum, 1, MPI_LONG_LONG, MPI_SUM, 0, g_tp_comm);
+    MPI_Reduce(&h2d_ns, &h2d_sum, 1, MPI_LONG_LONG, MPI_SUM, 0, g_tp_comm);
+
+    MPI_Reduce(&d2h_ns, &d2h_max, 1, MPI_LONG_LONG, MPI_MAX, 0, g_tp_comm);
+    MPI_Reduce(&mpi_ns, &mpi_max, 1, MPI_LONG_LONG, MPI_MAX, 0, g_tp_comm);
+    MPI_Reduce(&h2d_ns, &h2d_max, 1, MPI_LONG_LONG, MPI_MAX, 0, g_tp_comm);
+
+    // Keep output minimal: only world_rank==0 and tp_rank==0 prints
+    if (world_rank == 0 && tp_rank == 0) {
+        const double d2h_avg_s = (tp_size > 0) ? (double)d2h_sum / 1e9 / (double)tp_size : 0.0;
+        const double mpi_avg_s = (tp_size > 0) ? (double)mpi_sum / 1e9 / (double)tp_size : 0.0;
+        const double h2d_avg_s = (tp_size > 0) ? (double)h2d_sum / 1e9 / (double)tp_size : 0.0;
+
+        fprintf(stdout, "\n==== LFM_PROFILE: tensor_allreduce_sum() breakdown (TP group) ====\n");
+        fprintf(stdout, "calls(sum over TP)=%lld, bytes(sum over TP)=%lld (%.3f GiB)\n",
+                calls_sum, bytes_sum, (double)bytes_sum / (1024.0 * 1024.0 * 1024.0));
+        fprintf(stdout, "D2H avg=%0.6f s (max=%0.6f s)\n", d2h_avg_s, (double)d2h_max / 1e9);
+        fprintf(stdout, "MPI avg=%0.6f s (max=%0.6f s)\n", mpi_avg_s, (double)mpi_max / 1e9);
+        fprintf(stdout, "H2D avg=%0.6f s (max=%0.6f s)\n", h2d_avg_s, (double)h2d_max / 1e9);
+        fprintf(stdout, "===============================================================\n\n");
+        fflush(stdout);
+    }
+}
 
 // Global model loader (definition)
 std::unique_ptr<ModelLoader> g_model_loader;
@@ -665,9 +739,15 @@ void tensor_allreduce_sum(Tensor& t, int rank, int world_size, cudaStream_t stre
         h_cap = count;
     }
 
+    const bool prof = lfm_prof::enabled();
+    long long t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+    if (prof) t0 = now_ns_monotonic();
+
     // D2H
     CHECK_CUDA(cudaMemcpyAsync(h_buf, t.data(), count * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    if (prof) t1 = now_ns_monotonic();
 
     // MPI allreduce on host buffer (chunked to avoid int overflow)
     size_t offset = 0;
@@ -678,9 +758,20 @@ void tensor_allreduce_sum(Tensor& t, int rank, int world_size, cudaStream_t stre
         offset += (size_t)chunk;
     }
 
+    if (prof) t2 = now_ns_monotonic();
+
     // H2D
     CHECK_CUDA(cudaMemcpyAsync(t.data(), h_buf, count * sizeof(float), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    if (prof) {
+        t3 = now_ns_monotonic();
+        g_ar_calls.fetch_add(1, std::memory_order_relaxed);
+        g_ar_bytes.fetch_add((long long)count * (long long)sizeof(float), std::memory_order_relaxed);
+        g_ar_d2h_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+        g_ar_mpi_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
+        g_ar_h2d_ns.fetch_add(t3 - t2, std::memory_order_relaxed);
+    }
 }
 
 // ============================================================================
