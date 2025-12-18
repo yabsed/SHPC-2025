@@ -33,7 +33,7 @@ private:
 // MLP Layer (Feed-Forward Network)
 class MLP {
 public:
-    MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file);
+    MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file, bool use_tp = true);
     void forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce = true);
     
     // Fused RMSNorm + MLP forward (eliminates intermediate RMSNorm output)
@@ -55,6 +55,7 @@ private:
     // [TP 추가] Tensor Parallelism 상태
     int mpi_rank_;
     int mpi_world_size_;
+    bool use_tp_;
 };
 
 // Sparse MoE Block

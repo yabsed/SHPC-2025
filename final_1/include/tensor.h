@@ -133,4 +133,9 @@ namespace tensor_ops {
     // Convolution
     void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias,
                        Tensor& y, cudaStream_t stream = 0);
+
+    // Communication
+    void tensor_exchange_tokens(float* send_buf, int* send_counts, int* send_displs,
+                                float* recv_buf, int* recv_counts, int* recv_displs,
+                                cudaStream_t stream = 0);
 }
