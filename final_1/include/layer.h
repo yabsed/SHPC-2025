@@ -31,6 +31,8 @@ private:
 class MLP {
 public:
     MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file);
+    // When tensor_parallel=false, loads full weights (no slicing) and disables TP assumptions.
+    MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file, bool tensor_parallel);
     void forward(const Tensor& x, Tensor& y);
     void forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce = true);
     

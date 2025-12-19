@@ -947,13 +947,23 @@ void tensor_allreduce_sum(Tensor& t, int rank, int world_size, cudaStream_t stre
 // ============================================================================
 
 // MLP Implementation
-MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file) {
-    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
-    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
-    
-    w1_ = load_and_slice_tensor(w1_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
-    w3_ = load_and_slice_tensor(w3_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
-    w2_ = load_and_slice_tensor(w2_file, SliceType::COLUMN, mpi_rank_, mpi_world_size_);
+MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file)
+    : MLP(w1_file, w2_file, w3_file, true) {}
+
+MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file, bool tensor_parallel) {
+    if (tensor_parallel) {
+        MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+        MPI_Comm_size(g_tp_comm, &mpi_world_size_);
+        w1_ = load_and_slice_tensor(w1_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
+        w3_ = load_and_slice_tensor(w3_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
+        w2_ = load_and_slice_tensor(w2_file, SliceType::COLUMN, mpi_rank_, mpi_world_size_);
+    } else {
+        mpi_rank_ = 0;
+        mpi_world_size_ = 1;
+        w1_ = load_and_slice_tensor(w1_file, SliceType::NONE, 0, 1);
+        w3_ = load_and_slice_tensor(w3_file, SliceType::NONE, 0, 1);
+        w2_ = load_and_slice_tensor(w2_file, SliceType::NONE, 0, 1);
+    }
 }
 
 void MLP::forward(const Tensor& x, Tensor& y) {
@@ -1115,6 +1125,222 @@ static MoeThreadWorkspace& get_moe_workspace() {
     return ws;
 }
 
+// ============================================================================
+// Expert Parallelism (EP) workspace + kernels
+//
+// EP is implemented within g_tp_comm (intra-node communicator in main.cpp).
+// This preserves the existing data-parallel-across-nodes execution model.
+// ============================================================================
+
+struct MoeEPWorkspace {
+    std::vector<int> send_counts, send_displs;
+    std::vector<int> recv_counts, recv_displs;
+
+    // Device-side rank metadata
+    int* d_send_counts = nullptr;    // [world]
+    int* d_send_displs = nullptr;    // [world]
+    int* d_send_write_pos = nullptr; // [world]
+
+    // Device-side packed send order metadata
+    int* d_send_token = nullptr;     // [cap_assign]
+    int* d_send_expert = nullptr;    // [cap_assign] (local expert id on destination)
+    float* d_send_weight = nullptr;  // [cap_assign]
+
+    // Device-side comm buffers
+    float* d_send_x = nullptr;       // [cap_assign * hidden]
+    float* d_recv_x = nullptr;       // [cap_assign * hidden]
+    float* d_recv_out = nullptr;     // [cap_assign * hidden]
+    float* d_combine_x = nullptr;    // [cap_assign * hidden]
+    int* d_recv_expert = nullptr;    // [cap_assign]
+
+    // Host pinned staging buffers (portable MPI)
+    float* h_send_f = nullptr;
+    float* h_recv_f = nullptr;
+    int* h_send_i = nullptr;
+    int* h_recv_i = nullptr;
+
+    size_t cap_assign = 0;
+    size_t cap_floats = 0;
+    size_t h_cap_assign = 0;
+    size_t h_cap_floats = 0;
+
+    ~MoeEPWorkspace() {
+        if (d_send_counts) cudaFree(d_send_counts);
+        if (d_send_displs) cudaFree(d_send_displs);
+        if (d_send_write_pos) cudaFree(d_send_write_pos);
+        if (d_send_token) cudaFree(d_send_token);
+        if (d_send_expert) cudaFree(d_send_expert);
+        if (d_send_weight) cudaFree(d_send_weight);
+        if (d_send_x) cudaFree(d_send_x);
+        if (d_recv_x) cudaFree(d_recv_x);
+        if (d_recv_out) cudaFree(d_recv_out);
+        if (d_combine_x) cudaFree(d_combine_x);
+        if (d_recv_expert) cudaFree(d_recv_expert);
+        if (h_send_f) cudaFreeHost(h_send_f);
+        if (h_recv_f) cudaFreeHost(h_recv_f);
+        if (h_send_i) cudaFreeHost(h_send_i);
+        if (h_recv_i) cudaFreeHost(h_recv_i);
+    }
+
+    void ensure_capacity(size_t needed_assign, size_t hidden, int world_size) {
+        const size_t needed_floats = needed_assign * hidden;
+
+        if (cap_assign < needed_assign) {
+            if (d_send_token) cudaFree(d_send_token);
+            if (d_send_expert) cudaFree(d_send_expert);
+            if (d_send_weight) cudaFree(d_send_weight);
+            if (d_recv_expert) cudaFree(d_recv_expert);
+
+            CHECK_CUDA(cudaMalloc(&d_send_token, needed_assign * sizeof(int)));
+            CHECK_CUDA(cudaMalloc(&d_send_expert, needed_assign * sizeof(int)));
+            CHECK_CUDA(cudaMalloc(&d_send_weight, needed_assign * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_recv_expert, needed_assign * sizeof(int)));
+            cap_assign = needed_assign;
+        }
+
+        if (cap_floats < needed_floats) {
+            if (d_send_x) cudaFree(d_send_x);
+            if (d_recv_x) cudaFree(d_recv_x);
+            if (d_recv_out) cudaFree(d_recv_out);
+            if (d_combine_x) cudaFree(d_combine_x);
+
+            CHECK_CUDA(cudaMalloc(&d_send_x, needed_floats * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_recv_x, needed_floats * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_recv_out, needed_floats * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_combine_x, needed_floats * sizeof(float)));
+            cap_floats = needed_floats;
+        }
+
+        if (!d_send_counts) {
+            CHECK_CUDA(cudaMalloc(&d_send_counts, (size_t)world_size * sizeof(int)));
+            CHECK_CUDA(cudaMalloc(&d_send_displs, (size_t)world_size * sizeof(int)));
+            CHECK_CUDA(cudaMalloc(&d_send_write_pos, (size_t)world_size * sizeof(int)));
+        }
+
+        if (h_cap_floats < cap_floats) {
+            if (h_send_f) cudaFreeHost(h_send_f);
+            if (h_recv_f) cudaFreeHost(h_recv_f);
+            CHECK_CUDA(cudaMallocHost(&h_send_f, cap_floats * sizeof(float)));
+            CHECK_CUDA(cudaMallocHost(&h_recv_f, cap_floats * sizeof(float)));
+            h_cap_floats = cap_floats;
+        }
+        if (h_cap_assign < cap_assign) {
+            if (h_send_i) cudaFreeHost(h_send_i);
+            if (h_recv_i) cudaFreeHost(h_recv_i);
+            CHECK_CUDA(cudaMallocHost(&h_send_i, cap_assign * sizeof(int)));
+            CHECK_CUDA(cudaMallocHost(&h_recv_i, cap_assign * sizeof(int)));
+            h_cap_assign = cap_assign;
+        }
+
+        send_counts.assign(world_size, 0);
+        send_displs.assign(world_size, 0);
+        recv_counts.assign(world_size, 0);
+        recv_displs.assign(world_size, 0);
+    }
+};
+
+static MoeEPWorkspace& get_ep_workspace() {
+    static thread_local MoeEPWorkspace ws;
+    return ws;
+}
+
+__global__ void compute_send_counts_kernel(const int* topk_indices, int* send_counts,
+                                          int n, int experts_per_rank) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    int expert = topk_indices[idx];
+    int dest = expert / experts_per_rank;
+    atomicAdd(&send_counts[dest], 1);
+}
+
+__global__ void pack_dispatch_kernel(const float* __restrict__ x, int hidden,
+                                     const int* __restrict__ topk_indices,
+                                     const float* __restrict__ topk_weights,
+                                     int total_assignments, int k,
+                                     int experts_per_rank,
+                                     const int* __restrict__ send_displs,
+                                     int* __restrict__ send_write_pos,
+                                     float* __restrict__ send_x,
+                                     int* __restrict__ send_expert,
+                                     int* __restrict__ send_token,
+                                     float* __restrict__ send_weight) {
+    int a = (int)blockIdx.x;
+    if (a >= total_assignments) return;
+
+    __shared__ int sh_pos;
+    __shared__ int sh_token;
+
+    if (threadIdx.x == 0) {
+        int token = a / k;
+        int expert = topk_indices[a];
+        int dest = expert / experts_per_rank;
+        int local_expert = expert - dest * experts_per_rank;
+        (void)send_displs; // displs baked into initial write_pos
+
+        int pos = atomicAdd(&send_write_pos[dest], 1);
+        sh_pos = pos;
+        sh_token = token;
+        send_token[pos] = token;
+        send_expert[pos] = local_expert;
+        send_weight[pos] = topk_weights[a];
+    }
+    __syncthreads();
+
+    int pos = sh_pos;
+    int token = sh_token;
+
+    const float* src = x + (size_t)token * (size_t)hidden;
+    float* dst = send_x + (size_t)pos * (size_t)hidden;
+
+    for (int i = threadIdx.x * 4; i < (hidden / 4) * 4; i += blockDim.x * 4) {
+        *reinterpret_cast<float4*>(dst + i) = *reinterpret_cast<const float4*>(src + i);
+    }
+    for (int i = (hidden / 4) * 4 + threadIdx.x; i < hidden; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void scatter_ep_index_kernel(const int* __restrict__ expert_ids,
+                                        int* __restrict__ map_indices,
+                                        int* __restrict__ expert_write_pos,
+                                        int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    int e = expert_ids[idx];
+    int pos = atomicAdd(&expert_write_pos[e], 1);
+    map_indices[pos] = idx;
+}
+
+__global__ void unsort_ep_output_kernel(const float* __restrict__ sorted_output,
+                                       float* __restrict__ out,
+                                       const int* __restrict__ map_indices,
+                                       int num_assignments, int hidden) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = num_assignments * hidden;
+    if (idx >= total) return;
+    int row = idx / hidden;
+    int col = idx - row * hidden;
+    int orig = map_indices[row];
+    out[(size_t)orig * (size_t)hidden + (size_t)col] =
+        sorted_output[(size_t)row * (size_t)hidden + (size_t)col];
+}
+
+__global__ void scatter_ep_combine_kernel(const float* __restrict__ combine_x,
+                                         float* __restrict__ y,
+                                         const int* __restrict__ send_token,
+                                         const float* __restrict__ send_weight,
+                                         int num_assignments, int hidden) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = num_assignments * hidden;
+    if (idx >= total) return;
+    int row = idx / hidden;
+    int col = idx - row * hidden;
+    int token = send_token[row];
+    float w = send_weight[row];
+    atomicAdd(&y[(size_t)token * (size_t)hidden + (size_t)col],
+              combine_x[(size_t)row * (size_t)hidden + (size_t)col] * w);
+}
+
 SparseMoeBlock::SparseMoeBlock(int layer_idx) {
     MPI_Comm_rank(g_tp_comm, &mpi_rank_);
     MPI_Comm_size(g_tp_comm, &mpi_world_size_);
@@ -1123,13 +1349,25 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
     ss << "layers." << layer_idx << ".feed_forward.gate.weight";
     gate_ = Tensor::load_from_file(ss.str());
     
-    experts_.reserve(NUM_EXPERTS);
-    for (size_t i = 0; i < NUM_EXPERTS; i++) {
+    if (NUM_EXPERTS % (size_t)mpi_world_size_ != 0) {
+        if (mpi_rank_ == 0) {
+            fprintf(stderr, "Error: NUM_EXPERTS=%zu must be divisible by tp_size=%d for EP partitioning\n",
+                    NUM_EXPERTS, mpi_world_size_);
+        }
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+
+    const int experts_per_rank = (int)NUM_EXPERTS / mpi_world_size_;
+    const int start_expert = mpi_rank_ * experts_per_rank;
+
+    experts_.reserve((size_t)experts_per_rank);
+    for (int i = 0; i < experts_per_rank; i++) {
+        const int global_idx = start_expert + i;
         std::stringstream ss_w1, ss_w2, ss_w3;
-        ss_w1 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w1.weight";
-        ss_w2 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w2.weight";
-        ss_w3 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w3.weight";
-        experts_.emplace_back(ss_w1.str(), ss_w2.str(), ss_w3.str());
+        ss_w1 << "layers." << layer_idx << ".feed_forward.experts." << global_idx << ".w1.weight";
+        ss_w2 << "layers." << layer_idx << ".feed_forward.experts." << global_idx << ".w2.weight";
+        ss_w3 << "layers." << layer_idx << ".feed_forward.experts." << global_idx << ".w3.weight";
+        experts_.emplace_back(ss_w1.str(), ss_w2.str(), ss_w3.str(), false);
     }
     
     if (USE_EXPERT_BIAS) {
@@ -1189,110 +1427,95 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     tensor_ops::matmul_transposed(x_flat, gate_, router_logits, stream);
     
     route_tokens(router_logits, stream);
-    
-    // [Performance Optimization] GPU-based Sort & Gather
-    int total_assignments = num_tokens * NUM_EXPERTS_PER_TOK;
 
-    // 1. Reset counts
-    CHECK_CUDA(cudaMemsetAsync(ws.d_expert_counts, 0, NUM_EXPERTS * sizeof(int), stream));
-    
-    // 2. Count experts
-    int threads = 256;
-    int blocks = (total_assignments + threads - 1) / threads;
-    compute_expert_counts_kernel<<<blocks, threads, 0, stream>>>(ws.d_topk_indices, ws.d_expert_counts, total_assignments);
+    // ---------------------------------------------------------------------
+    // Single-rank fast path (existing implementation)
+    // ---------------------------------------------------------------------
+    if (mpi_world_size_ == 1) {
+        int total_assignments = (int)(num_tokens * NUM_EXPERTS_PER_TOK);
 
-    // 3. Offsets on GPU
-    {
-        void* temp = ws.d_scan_temp;
-        size_t temp_bytes = ws.scan_temp_bytes;
-        CHECK_CUDA(cub::DeviceScan::ExclusiveSum(nullptr, temp_bytes,
-                                                 ws.d_expert_counts, ws.d_expert_offsets,
-                                                 (int)NUM_EXPERTS, stream));
-        if (temp == nullptr || temp_bytes > ws.scan_temp_bytes) {
-            if (ws.d_scan_temp) CHECK_CUDA(cudaFree(ws.d_scan_temp));
-            CHECK_CUDA(cudaMalloc(&ws.d_scan_temp, temp_bytes));
-            ws.scan_temp_bytes = temp_bytes;
+        CHECK_CUDA(cudaMemsetAsync(ws.d_expert_counts, 0, NUM_EXPERTS * sizeof(int), stream));
+
+        int threads = 256;
+        int blocks = (total_assignments + threads - 1) / threads;
+        compute_expert_counts_kernel<<<blocks, threads, 0, stream>>>(ws.d_topk_indices, ws.d_expert_counts, total_assignments);
+
+        {
+            void* temp = ws.d_scan_temp;
+            size_t temp_bytes = ws.scan_temp_bytes;
+            CHECK_CUDA(cub::DeviceScan::ExclusiveSum(nullptr, temp_bytes,
+                                                     ws.d_expert_counts, ws.d_expert_offsets,
+                                                     (int)NUM_EXPERTS, stream));
+            if (temp == nullptr || temp_bytes > ws.scan_temp_bytes) {
+                if (ws.d_scan_temp) CHECK_CUDA(cudaFree(ws.d_scan_temp));
+                CHECK_CUDA(cudaMalloc(&ws.d_scan_temp, temp_bytes));
+                ws.scan_temp_bytes = temp_bytes;
+            }
+            CHECK_CUDA(cub::DeviceScan::ExclusiveSum(ws.d_scan_temp, ws.scan_temp_bytes,
+                                                     ws.d_expert_counts, ws.d_expert_offsets,
+                                                     (int)NUM_EXPERTS, stream));
         }
-        CHECK_CUDA(cub::DeviceScan::ExclusiveSum(ws.d_scan_temp, ws.scan_temp_bytes,
-                                                 ws.d_expert_counts, ws.d_expert_offsets,
-                                                 (int)NUM_EXPERTS, stream));
-    }
 
-    // 4. Initialize write positions
-    CHECK_CUDA(cudaMemcpyAsync(ws.d_expert_write_pos, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
-                               cudaMemcpyDeviceToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(ws.d_expert_write_pos, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
+                                   cudaMemcpyDeviceToDevice, stream));
 
-    // 5. Kick off tiny metadata copy
-    CHECK_CUDA(cudaEventRecord(ws.meta_ready_event, stream));
-    CHECK_CUDA(cudaStreamWaitEvent(ws.meta_stream, ws.meta_ready_event, 0));
-    CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_counts, ws.d_expert_counts, NUM_EXPERTS * sizeof(int),
-                               cudaMemcpyDeviceToHost, ws.meta_stream));
-    CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_offsets, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
-                               cudaMemcpyDeviceToHost, ws.meta_stream));
-    
-    // 6. Scatter Indices
-    if (ws.map_capacity < (size_t)total_assignments) {
-        if (ws.d_map_indices) CHECK_CUDA(cudaFree(ws.d_map_indices));
-        if (ws.d_weights) CHECK_CUDA(cudaFree(ws.d_weights));
-        CHECK_CUDA(cudaMalloc(&ws.d_map_indices, total_assignments * sizeof(int)));
-        CHECK_CUDA(cudaMalloc(&ws.d_weights, total_assignments * sizeof(float)));
-        ws.map_capacity = (size_t)total_assignments;
-    }
-    
-    scatter_moe_index_kernel<<<blocks, threads, 0, stream>>>(ws.d_topk_indices, ws.d_topk_weights,
-                                                             ws.d_map_indices, ws.d_weights,
-                                                             ws.d_expert_write_pos, total_assignments, NUM_EXPERTS_PER_TOK);
-    
-    // [수정 3] Tensor 객체 대신 Workspace 버퍼 사용
-    // 7. Gather
-    size_t needed_elems = (size_t)total_assignments * hidden_size;
-    if (ws.sorted_capacity < needed_elems) {
-        if (ws.d_sorted_input) CHECK_CUDA(cudaFree(ws.d_sorted_input));
-        if (ws.d_sorted_output) CHECK_CUDA(cudaFree(ws.d_sorted_output));
-        CHECK_CUDA(cudaMalloc(&ws.d_sorted_input, needed_elems * sizeof(float)));
-        CHECK_CUDA(cudaMalloc(&ws.d_sorted_output, needed_elems * sizeof(float)));
-        ws.sorted_capacity = needed_elems;
-    }
+        CHECK_CUDA(cudaEventRecord(ws.meta_ready_event, stream));
+        CHECK_CUDA(cudaStreamWaitEvent(ws.meta_stream, ws.meta_ready_event, 0));
+        CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_counts, ws.d_expert_counts, NUM_EXPERTS * sizeof(int),
+                                   cudaMemcpyDeviceToHost, ws.meta_stream));
+        CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_offsets, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
+                                   cudaMemcpyDeviceToHost, ws.meta_stream));
 
-    blocks = (total_assignments * hidden_size + threads - 1) / threads;
-    gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(x_flat.data(), ws.d_sorted_input, ws.d_map_indices, 
-                                                            total_assignments, hidden_size);
+        if (ws.map_capacity < (size_t)total_assignments) {
+            if (ws.d_map_indices) CHECK_CUDA(cudaFree(ws.d_map_indices));
+            if (ws.d_weights) CHECK_CUDA(cudaFree(ws.d_weights));
+            CHECK_CUDA(cudaMalloc(&ws.d_map_indices, total_assignments * sizeof(int)));
+            CHECK_CUDA(cudaMalloc(&ws.d_weights, total_assignments * sizeof(float)));
+            ws.map_capacity = (size_t)total_assignments;
+        }
 
-    // Initialize expert streams if needed
-    if (mpi_world_size_ == 1) ws.init_expert_streams(std::min<size_t>(8, NUM_EXPERTS));
+        scatter_moe_index_kernel<<<blocks, threads, 0, stream>>>(ws.d_topk_indices, ws.d_topk_weights,
+                                                                 ws.d_map_indices, ws.d_weights,
+                                                                 ws.d_expert_write_pos, total_assignments, (int)NUM_EXPERTS_PER_TOK);
 
-    if (mpi_world_size_ == 1 && ws.streams_initialized) {
+        size_t needed_elems = (size_t)total_assignments * hidden_size;
+        if (ws.sorted_capacity < needed_elems) {
+            if (ws.d_sorted_input) CHECK_CUDA(cudaFree(ws.d_sorted_input));
+            if (ws.d_sorted_output) CHECK_CUDA(cudaFree(ws.d_sorted_output));
+            CHECK_CUDA(cudaMalloc(&ws.d_sorted_input, needed_elems * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&ws.d_sorted_output, needed_elems * sizeof(float)));
+            ws.sorted_capacity = needed_elems;
+        }
+
+        blocks = (int)((total_assignments * hidden_size + threads - 1) / threads);
+        gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(x_flat.data(), ws.d_sorted_input, ws.d_map_indices,
+                                                                total_assignments, (int)hidden_size);
+
+        ws.init_expert_streams((int)std::min<size_t>(8, experts_.size()));
         CHECK_CUDA(cudaEventRecord(ws.gather_done_event, stream));
         for (size_t s = 0; s < ws.expert_streams.size(); s++) {
             CHECK_CUDA(cudaStreamWaitEvent(ws.expert_streams[s], ws.gather_done_event, 0));
         }
-    }
-    
-    // 8. Batch Execution
-    // Sync metadata
-    CHECK_CUDA(cudaStreamSynchronize(ws.meta_stream));
 
-    std::vector<int> expert_offsets(NUM_EXPERTS);
-    std::vector<int> expert_counts(NUM_EXPERTS);
-    for (int i = 0; i < NUM_EXPERTS; i++) {
-        expert_counts[i] = ws.h_expert_counts[i];
-        expert_offsets[i] = ws.h_expert_offsets[i];
-    }
+        CHECK_CUDA(cudaStreamSynchronize(ws.meta_stream));
 
-    if (mpi_world_size_ == 1 && ws.streams_initialized) {
-        for (size_t e = 0; e < NUM_EXPERTS; e++) {
-            int count = expert_counts[e];
+        std::vector<int> expert_offsets(NUM_EXPERTS);
+        std::vector<int> expert_counts(NUM_EXPERTS);
+        for (int i = 0; i < (int)NUM_EXPERTS; i++) {
+            expert_counts[i] = ws.h_expert_counts[i];
+            expert_offsets[i] = ws.h_expert_offsets[i];
+        }
+
+        for (size_t e = 0; e < experts_.size(); e++) {
+            int count = expert_counts[(int)e];
             if (count == 0) continue;
-
-            int offset = expert_offsets[e];
+            int offset = expert_offsets[(int)e];
             cudaStream_t estream = ws.expert_streams[(int)(e % ws.expert_streams.size())];
 
-            // [수정 4] Raw 포인터를 Tensor View로 감싸서 전달 (copy=false 중요)
             Tensor expert_in_view({(size_t)count, hidden_size},
-                                  ws.d_sorted_input + offset * hidden_size, false);
+                                  ws.d_sorted_input + (size_t)offset * hidden_size, false);
             Tensor expert_out_view({(size_t)count, hidden_size},
-                                   ws.d_sorted_output + offset * hidden_size, false);
-
+                                   ws.d_sorted_output + (size_t)offset * hidden_size, false);
             experts_[e].forward(expert_in_view, expert_out_view, estream, true);
         }
 
@@ -1300,30 +1523,221 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
             CHECK_CUDA(cudaEventRecord(ws.expert_done_events[s], ws.expert_streams[s]));
             CHECK_CUDA(cudaStreamWaitEvent(stream, ws.expert_done_events[s], 0));
         }
-    } else {
-        // Sequential fallback (TP mode)
-        for (size_t e = 0; e < NUM_EXPERTS; e++) {
-            int count = expert_counts[e];
-            if (count == 0) continue;
-            int offset = expert_offsets[e];
-            // [수정 4] Raw 포인터를 Tensor View로 감싸서 전달
-            Tensor expert_in_view({(size_t)count, hidden_size}, ws.d_sorted_input + offset * hidden_size, false);
-            Tensor expert_out_view({(size_t)count, hidden_size}, ws.d_sorted_output + offset * hidden_size, false);
-            experts_[e].forward(expert_in_view, expert_out_view, stream, false);
+
+        y = Tensor({batch, seq_len, hidden_size});
+        y.zero();
+        scatter_moe_output_kernel<<<blocks, threads, 0, stream>>>(ws.d_sorted_output, y.data(),
+                                                                  ws.d_map_indices, ws.d_weights,
+                                                                  total_assignments, (int)hidden_size);
+
+        Tensor y_flat = y.view({num_tokens, hidden_size});
+        tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_, stream);
+        return;
+    }
+
+    // ---------------------------------------------------------------------
+    // Multi-rank EP path: MPI_Alltoallv dispatch/return
+    // ---------------------------------------------------------------------
+
+    const int total_assignments = (int)(num_tokens * NUM_EXPERTS_PER_TOK);
+    const int experts_per_rank = (int)NUM_EXPERTS / mpi_world_size_;
+
+    MoeEPWorkspace& ep = get_ep_workspace();
+    // IMPORTANT: total_recv can exceed local total_assignments under routing skew.
+    // We size buffers after we learn total_send/total_recv.
+    ep.ensure_capacity(1, hidden_size, mpi_world_size_);
+
+    CHECK_CUDA(cudaMemsetAsync(ep.d_send_counts, 0, (size_t)mpi_world_size_ * sizeof(int), stream));
+    {
+        int threads = 256;
+        int blocks = (total_assignments + threads - 1) / threads;
+        compute_send_counts_kernel<<<blocks, threads, 0, stream>>>(ws.d_topk_indices, ep.d_send_counts,
+                                                                   total_assignments, experts_per_rank);
+    }
+
+    CHECK_CUDA(cudaMemcpyAsync(ep.send_counts.data(), ep.d_send_counts,
+                               (size_t)mpi_world_size_ * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    MPI_Alltoall(ep.send_counts.data(), 1, MPI_INT,
+                 ep.recv_counts.data(), 1, MPI_INT, g_tp_comm);
+
+    int total_send = 0;
+    int total_recv = 0;
+    for (int r = 0; r < mpi_world_size_; r++) {
+        ep.send_displs[r] = total_send;
+        ep.recv_displs[r] = total_recv;
+        total_send += ep.send_counts[r];
+        total_recv += ep.recv_counts[r];
+    }
+
+    {
+        const size_t needed_assign = (size_t)std::max(total_send, total_recv);
+        if (ep.cap_assign < needed_assign || ep.cap_floats < needed_assign * hidden_size) {
+            const std::vector<int> saved_send_counts = ep.send_counts;
+            const std::vector<int> saved_send_displs = ep.send_displs;
+            const std::vector<int> saved_recv_counts = ep.recv_counts;
+            const std::vector<int> saved_recv_displs = ep.recv_displs;
+
+            ep.ensure_capacity(needed_assign, hidden_size, mpi_world_size_);
+
+            ep.send_counts = saved_send_counts;
+            ep.send_displs = saved_send_displs;
+            ep.recv_counts = saved_recv_counts;
+            ep.recv_displs = saved_recv_displs;
         }
     }
-    
-    // 9. Scatter
-    y = Tensor({batch, seq_len, hidden_size});
-    y.zero(); 
-    
-    // [수정 5] sorted_output 대신 Workspace 버퍼 사용
-    scatter_moe_output_kernel<<<blocks, threads, 0, stream>>>(ws.d_sorted_output, y.data(), 
-                                                              ws.d_map_indices, ws.d_weights,
-                                                              total_assignments, hidden_size);
 
-    Tensor y_flat = y.view({num_tokens, hidden_size});
-    tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_, stream);
+    CHECK_CUDA(cudaMemcpyAsync(ep.d_send_displs, ep.send_displs.data(),
+                               (size_t)mpi_world_size_ * sizeof(int), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(ep.d_send_write_pos, ep.send_displs.data(),
+                               (size_t)mpi_world_size_ * sizeof(int), cudaMemcpyHostToDevice, stream));
+
+    {
+        const int pack_threads = 256;
+        pack_dispatch_kernel<<<total_assignments, pack_threads, 0, stream>>>(
+            x_flat.data(), (int)hidden_size,
+            ws.d_topk_indices, ws.d_topk_weights,
+            total_assignments, (int)NUM_EXPERTS_PER_TOK,
+            experts_per_rank,
+            ep.d_send_displs, ep.d_send_write_pos,
+            ep.d_send_x,
+            ep.d_send_expert,
+            ep.d_send_token,
+            ep.d_send_weight);
+    }
+
+    if (total_send > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(ep.h_send_f, ep.d_send_x,
+                                   (size_t)total_send * hidden_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaMemcpyAsync(ep.h_send_i, ep.d_send_expert,
+                                   (size_t)total_send * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    std::vector<int> send_counts_f(mpi_world_size_), send_displs_f(mpi_world_size_);
+    std::vector<int> recv_counts_f(mpi_world_size_), recv_displs_f(mpi_world_size_);
+    for (int r = 0; r < mpi_world_size_; r++) {
+        send_counts_f[r] = ep.send_counts[r] * (int)hidden_size;
+        send_displs_f[r] = ep.send_displs[r] * (int)hidden_size;
+        recv_counts_f[r] = ep.recv_counts[r] * (int)hidden_size;
+        recv_displs_f[r] = ep.recv_displs[r] * (int)hidden_size;
+    }
+
+    MPI_Alltoallv(ep.h_send_f, send_counts_f.data(), send_displs_f.data(), MPI_FLOAT,
+                  ep.h_recv_f, recv_counts_f.data(), recv_displs_f.data(), MPI_FLOAT,
+                  g_tp_comm);
+    MPI_Alltoallv(ep.h_send_i, ep.send_counts.data(), ep.send_displs.data(), MPI_INT,
+                  ep.h_recv_i, ep.recv_counts.data(), ep.recv_displs.data(), MPI_INT,
+                  g_tp_comm);
+
+    if (total_recv > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(ep.d_recv_x, ep.h_recv_f,
+                                   (size_t)total_recv * hidden_size * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(ep.d_recv_expert, ep.h_recv_i,
+                                   (size_t)total_recv * sizeof(int), cudaMemcpyHostToDevice, stream));
+    }
+
+    // Local expert compute on received assignments
+    if (total_recv > 0) {
+        CHECK_CUDA(cudaMemsetAsync(ws.d_expert_counts, 0, NUM_EXPERTS * sizeof(int), stream));
+
+        int threads = 256;
+        int blocks = (total_recv + threads - 1) / threads;
+        compute_expert_counts_kernel<<<blocks, threads, 0, stream>>>(ep.d_recv_expert, ws.d_expert_counts, total_recv);
+
+        {
+            void* temp = ws.d_scan_temp;
+            size_t temp_bytes = ws.scan_temp_bytes;
+            CHECK_CUDA(cub::DeviceScan::ExclusiveSum(nullptr, temp_bytes,
+                                                     ws.d_expert_counts, ws.d_expert_offsets,
+                                                     (int)NUM_EXPERTS, stream));
+            if (temp == nullptr || temp_bytes > ws.scan_temp_bytes) {
+                if (ws.d_scan_temp) CHECK_CUDA(cudaFree(ws.d_scan_temp));
+                CHECK_CUDA(cudaMalloc(&ws.d_scan_temp, temp_bytes));
+                ws.scan_temp_bytes = temp_bytes;
+            }
+            CHECK_CUDA(cub::DeviceScan::ExclusiveSum(ws.d_scan_temp, ws.scan_temp_bytes,
+                                                     ws.d_expert_counts, ws.d_expert_offsets,
+                                                     (int)NUM_EXPERTS, stream));
+        }
+
+        CHECK_CUDA(cudaMemcpyAsync(ws.d_expert_write_pos, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
+                                   cudaMemcpyDeviceToDevice, stream));
+
+        CHECK_CUDA(cudaEventRecord(ws.meta_ready_event, stream));
+        CHECK_CUDA(cudaStreamWaitEvent(ws.meta_stream, ws.meta_ready_event, 0));
+        CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_counts, ws.d_expert_counts, NUM_EXPERTS * sizeof(int),
+                                   cudaMemcpyDeviceToHost, ws.meta_stream));
+        CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_offsets, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
+                                   cudaMemcpyDeviceToHost, ws.meta_stream));
+
+        if (ws.map_capacity < (size_t)total_recv) {
+            if (ws.d_map_indices) CHECK_CUDA(cudaFree(ws.d_map_indices));
+            CHECK_CUDA(cudaMalloc(&ws.d_map_indices, (size_t)total_recv * sizeof(int)));
+            ws.map_capacity = (size_t)total_recv;
+        }
+        scatter_ep_index_kernel<<<blocks, threads, 0, stream>>>(ep.d_recv_expert, ws.d_map_indices,
+                                                                ws.d_expert_write_pos, total_recv);
+
+        size_t needed_elems = (size_t)total_recv * hidden_size;
+        if (ws.sorted_capacity < needed_elems) {
+            if (ws.d_sorted_input) CHECK_CUDA(cudaFree(ws.d_sorted_input));
+            if (ws.d_sorted_output) CHECK_CUDA(cudaFree(ws.d_sorted_output));
+            CHECK_CUDA(cudaMalloc(&ws.d_sorted_input, needed_elems * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&ws.d_sorted_output, needed_elems * sizeof(float)));
+            ws.sorted_capacity = needed_elems;
+        }
+
+        blocks = (int)(((size_t)total_recv * hidden_size + threads - 1) / threads);
+        gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(ep.d_recv_x, ws.d_sorted_input, ws.d_map_indices,
+                                                                total_recv, (int)hidden_size);
+
+        CHECK_CUDA(cudaStreamSynchronize(ws.meta_stream));
+
+        for (int e = 0; e < experts_per_rank; e++) {
+            int count = ws.h_expert_counts[e];
+            if (count == 0) continue;
+            int offset = ws.h_expert_offsets[e];
+
+            Tensor expert_in_view({(size_t)count, hidden_size},
+                                  ws.d_sorted_input + (size_t)offset * hidden_size, false);
+            Tensor expert_out_view({(size_t)count, hidden_size},
+                                   ws.d_sorted_output + (size_t)offset * hidden_size, false);
+            experts_[(size_t)e].forward(expert_in_view, expert_out_view, stream, false);
+        }
+
+        blocks = (int)(((size_t)total_recv * hidden_size + threads - 1) / threads);
+        unsort_ep_output_kernel<<<blocks, threads, 0, stream>>>(ws.d_sorted_output, ep.d_recv_out,
+                                                                ws.d_map_indices, total_recv, (int)hidden_size);
+    }
+
+    // Return results
+    if (total_recv > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(ep.h_send_f, ep.d_recv_out,
+                                   (size_t)total_recv * hidden_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    MPI_Alltoallv(ep.h_send_f, recv_counts_f.data(), recv_displs_f.data(), MPI_FLOAT,
+                  ep.h_recv_f, send_counts_f.data(), send_displs_f.data(), MPI_FLOAT,
+                  g_tp_comm);
+
+    if (total_send > 0) {
+        CHECK_CUDA(cudaMemcpyAsync(ep.d_combine_x, ep.h_recv_f,
+                                   (size_t)total_send * hidden_size * sizeof(float), cudaMemcpyHostToDevice, stream));
+    }
+
+    y = Tensor({batch, seq_len, hidden_size});
+    y.zero();
+    if (total_send > 0) {
+        Tensor y_flat = y.view({num_tokens, hidden_size});
+        int threads = 256;
+        int blocks = (int)(((size_t)total_send * hidden_size + threads - 1) / threads);
+        scatter_ep_combine_kernel<<<blocks, threads, 0, stream>>>(ep.d_combine_x, y_flat.data(),
+                                                                  ep.d_send_token, ep.d_send_weight,
+                                                                  total_send, (int)hidden_size);
+    }
 }
 
 // Attention Implementation
