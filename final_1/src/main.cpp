@@ -1,6 +1,6 @@
 #include <cuda_runtime.h>
 #include <mpi.h>
-#include <omp.h> // [OpenMP] 헤더 추가
+#include <omp.h>
 
 #include "model.h"
 #include <iostream>
@@ -16,7 +16,7 @@
 extern MPI_Comm g_tp_comm;
 
 static int num_samples = 1;
-static int micro_batch_size = 0; // 0 means auto (equal to num_samples)
+static int micro_batch_size = 0;
 static bool run_validation = false;
 static bool run_warmup = false;
 
@@ -133,12 +133,9 @@ void parse_args(int argc, char **argv) {
 int main(int argc, char* argv[]) {
     int mpi_rank, mpi_size;
     
-    // [OpenMP] MPI 초기화를 Thread-Safe 모드로 변경
     int provided;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
     if (provided < MPI_THREAD_MULTIPLE) {
-        // 일부 MPI 구현체는 MULTIPLE을 지원하지 않을 수 있음. 경고 출력.
-        // 하지만 -fopenmp가 있다면 보통 동작함.
         int r; MPI_Comm_rank(MPI_COMM_WORLD, &r);
         if (r == 0) fprintf(stderr, "Warning: MPI_THREAD_MULTIPLE not supported, falling back to %d\n", provided);
     }
@@ -361,13 +358,10 @@ int main(int argc, char* argv[]) {
         // Output tensors for each stream to allow memory reuse and safety
         std::vector<Tensor> stream_logits(n_streams);
 
-        // [OpenMP] Multi-threaded Pipeline Loop
-        // CPU가 AllReduce 등 동기화로 멈추는 동안 다른 스레드가 다음 배치를 실행할 수 있게 함.
         omp_set_num_threads(n_streams);
 
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < local_num_samples; i += micro_batch_size) {
-            // [OpenMP] 스레드 번호를 통해 고유한 스트림 사용 (0 또는 1)
             int stream_idx = omp_get_thread_num(); 
             
             int current_batch = std::min(micro_batch_size, local_num_samples - i);
@@ -381,9 +375,6 @@ int main(int argc, char* argv[]) {
                                       cudaMemcpyHostToDevice,
                                       streams[stream_idx]));
 
-            // 2. Compute (Async)
-            // 내부에서 AllReduce로 인해 CPU가 블로킹되더라도, OpenMP의 다른 스레드는 
-            // 자신의 반복분(Iteration)을 수행하므로 GPU는 멈추지 않고 계속 일할 수 있음.
             model.forward_batch(d_input_ids + current_offset, 
                                (size_t)current_batch, 
                                (size_t)seq_length, 
