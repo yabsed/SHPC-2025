@@ -14,6 +14,8 @@
 #include <cmath>
 #include <vector>
 
+#include <cfloat>
+
 extern MPI_Comm g_tp_comm;
 
 // Global model loader (definition)
@@ -198,6 +200,216 @@ __global__ void causal_mask_kernel(float* scores, int seq_len) {
 // ============================================================================
 // Batched Fused Attention Kernels (Parallelized across batch and heads)
 // ============================================================================
+
+// ----------------------------------------------------------------------------
+// [Fused Attention] Pure CUDA kernel (no global SxS scores)
+//
+// Computes O = softmax(Q K^T * scale + causal_mask) V
+//
+// Layout:
+//   Q: (B, Hq, S, D)
+//   K: (B, Hkv, S, D)
+//   V: (B, Hkv, S, D)
+//   O: (B, Hq, S, D)
+//
+// GQA: maps query head h -> kv_h = h / (Hq/Hkv)
+// Causal: col > row masked.
+// Online softmax: keeps (m_i, l_i) per query row.
+// ----------------------------------------------------------------------------
+
+static __device__ __forceinline__ float warp_reduce_sum(float v) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffff, v, offset);
+    }
+    return v;
+}
+
+// Tile sizes. Tuned for HEAD_DIM=64 in this model.
+constexpr int FA_BR = 4;   // warps/CTA (rows per block)
+constexpr int FA_BC = 64;  // columns per tile
+
+__global__ void fused_attention_gqa_causal_kernel(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ O,
+    int num_q_heads,
+    int num_kv_heads,
+    int seq_len,
+    float scale) {
+
+    constexpr int D = (int)HEAD_DIM;
+    static_assert(HEAD_DIM > 0, "HEAD_DIM must be > 0");
+    static_assert(HEAD_DIM <= 128, "This fused attention kernel supports HEAD_DIM <= 128");
+
+    const int b = (int)blockIdx.z;
+    const int h = (int)blockIdx.y;
+    const int row_block = (int)blockIdx.x;
+
+    const int lane = (int)(threadIdx.x & 31);
+    const int warp = (int)(threadIdx.x >> 5); // 0..FA_BR-1
+
+    const int row = row_block * FA_BR + warp;
+
+    const int group_size = (num_kv_heads > 0) ? (num_q_heads / num_kv_heads) : 1;
+    const int kv_h = (group_size > 0) ? (h / group_size) : 0;
+
+    const size_t q_base = ((size_t)b * (size_t)num_q_heads + (size_t)h) * (size_t)seq_len * (size_t)D;
+    const size_t kv_base = ((size_t)b * (size_t)num_kv_heads + (size_t)kv_h) * (size_t)seq_len * (size_t)D;
+    const size_t o_base = ((size_t)b * (size_t)num_q_heads + (size_t)h) * (size_t)seq_len * (size_t)D;
+
+    __shared__ float s_q[FA_BR][D];
+    __shared__ float s_k[FA_BC][D];
+    __shared__ float s_v[FA_BC][D];
+    __shared__ float s_scores[FA_BR][FA_BC];
+    __shared__ float s_probs[FA_BR][FA_BC];
+    __shared__ float s_l[FA_BR];
+    __shared__ float s_pexp[FA_BR];
+
+    // Load Q tile (one row per warp)
+    if (warp < FA_BR && row < seq_len) {
+        for (int d = lane; d < D; d += 32) {
+            s_q[warp][d] = Q[q_base + (size_t)row * (size_t)D + (size_t)d];
+        }
+    }
+    __syncthreads();
+
+    // Per-row online softmax state
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    constexpr int CHUNKS = (D + 31) / 32;
+    float o_acc[CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < CHUNKS; c++) o_acc[c] = 0.0f;
+
+    // Ensure all warps iterate same number of tiles (for __syncthreads).
+    const int max_row_in_block = min(row_block * FA_BR + (FA_BR - 1), seq_len - 1);
+    const int max_tile = max_row_in_block / FA_BC;
+
+    for (int tile = 0; tile <= max_tile; tile++) {
+        const int col_start = tile * FA_BC;
+
+        // Load K/V tile into shared memory cooperatively.
+        for (int idx = (int)threadIdx.x; idx < FA_BC * D; idx += (int)blockDim.x) {
+            const int k = idx / D;
+            const int d = idx - k * D;
+            const int col = col_start + k;
+
+            float kval = 0.0f;
+            float vval = 0.0f;
+            if (col < seq_len) {
+                kval = K[kv_base + (size_t)col * (size_t)D + (size_t)d];
+                vval = V[kv_base + (size_t)col * (size_t)D + (size_t)d];
+            }
+            s_k[k][d] = kval;
+            s_v[k][d] = vval;
+        }
+        __syncthreads();
+
+        // Compute scores for this tile (one warp -> one row)
+        if (warp < FA_BR && row < seq_len) {
+            for (int k = 0; k < FA_BC; k++) {
+                const int col = col_start + k;
+                float score = -INFINITY;
+                if (col < seq_len && col <= row) {
+                    float dot = 0.0f;
+                    for (int d = lane; d < D; d += 32) {
+                        dot += s_q[warp][d] * s_k[k][d];
+                    }
+                    dot = warp_reduce_sum(dot);
+                    if (lane == 0) score = dot * scale;
+                }
+                if (lane == 0) {
+                    s_scores[warp][k] = score;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Online softmax update + accumulate O
+        if (warp < FA_BR && row < seq_len) {
+            // Compute m_next, tile probs, and l_next on lane0
+            float p_exp = 1.0f;
+            if (lane == 0) {
+                float tile_max = -INFINITY;
+                #pragma unroll
+                for (int k = 0; k < FA_BC; k++) tile_max = fmaxf(tile_max, s_scores[warp][k]);
+
+                const float m_next = fmaxf(m_i, tile_max);
+                p_exp = __expf(m_i - m_next);
+
+                float tile_sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < FA_BC; k++) {
+                    float p = __expf(s_scores[warp][k] - m_next);
+                    // exp(-inf) becomes 0, which is correct for masked/out-of-range.
+                    s_probs[warp][k] = p;
+                    tile_sum += p;
+                }
+
+                const float l_next = l_i * p_exp + tile_sum;
+                s_l[warp] = l_next;
+                s_pexp[warp] = p_exp;
+                m_i = m_next;
+                l_i = l_next;
+            }
+
+            // Broadcast p_exp and l_i from shared.
+            __syncwarp();
+            p_exp = s_pexp[warp];
+            const float l_cur = s_l[warp];
+            (void)l_cur;
+
+            // Update partial output accumulator for this warp/row.
+            #pragma unroll
+            for (int c = 0; c < CHUNKS; c++) {
+                const int d = lane + c * 32;
+                float v_sum = 0.0f;
+                if (d < D) {
+                    #pragma unroll
+                    for (int k = 0; k < FA_BC; k++) {
+                        v_sum += s_probs[warp][k] * s_v[k][d];
+                    }
+                }
+                o_acc[c] = o_acc[c] * p_exp + v_sum;
+            }
+
+        }
+        __syncthreads();
+    }
+
+    // Store O = o_acc / l_i
+    if (warp < FA_BR && row < seq_len) {
+        const float inv_l = 1.0f / (s_l[warp] + 1e-9f);
+        #pragma unroll
+        for (int c = 0; c < CHUNKS; c++) {
+            const int d = lane + c * 32;
+            if (d < D) {
+                O[o_base + (size_t)row * (size_t)D + (size_t)d] = o_acc[c] * inv_l;
+            }
+        }
+    }
+}
+
+static void launch_fused_attention_gqa_causal(
+    const Tensor& Q,
+    const Tensor& K,
+    const Tensor& V,
+    Tensor& O,
+    int batch,
+    int num_q_heads,
+    int num_kv_heads,
+    int seq_len,
+    float scale,
+    cudaStream_t stream) {
+
+    dim3 grid((seq_len + FA_BR - 1) / FA_BR, num_q_heads, batch);
+    dim3 block(FA_BR * 32);
+    fused_attention_gqa_causal_kernel<<<grid, block, 0, stream>>>(
+        Q.data(), K.data(), V.data(), O.data(),
+        num_q_heads, num_kv_heads, seq_len, scale);
+}
 
 // Simple batched Q @ K^T kernel - each thread computes one element
 // Q, K: (batch * num_heads, seq_len, head_dim)
@@ -1193,19 +1405,16 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     
     tensor_ops::apply_rotary_pos_emb(q, k, cos, sin, stream);
     
-    Tensor k_repeated({batch, local_num_q_heads, seq_len, HEAD_DIM});
-    Tensor v_repeated({batch, local_num_q_heads, seq_len, HEAD_DIM});
-    size_t n_rep_local = local_num_q_heads / local_num_kv_heads;
-    if (n_rep_local < 1) n_rep_local = 1;
-    tensor_ops::repeat_kv(k, n_rep_local, k_repeated, stream);
-    tensor_ops::repeat_kv(v, n_rep_local, v_repeated, stream);
-    
     float scale = 1.0f / std::sqrt((float)HEAD_DIM);
     Tensor attn_output({batch, local_num_q_heads, seq_len, HEAD_DIM});
-    
-    int batch_heads = batch * local_num_q_heads;
-    launch_batched_attention(q, k_repeated, v_repeated, attn_output, scale, 
-                             batch_heads, seq_len, HEAD_DIM, stream);
+
+    // Fused attention: avoids materializing (SxS) scores in VRAM.
+    // GQA: maps Q head -> KV head inside the kernel (no repeat_kv).
+    (void)attention_mask; // attention_mask not used (causal masking is enforced in-kernel)
+    launch_fused_attention_gqa_causal(
+        q, k, v, attn_output,
+        (int)batch, (int)local_num_q_heads, (int)local_num_kv_heads, (int)seq_len,
+        scale, stream);
     
     Tensor attn_permuted({batch, seq_len, local_num_q_heads, HEAD_DIM});
     launch_permute_0213(attn_output, attn_permuted, stream);
