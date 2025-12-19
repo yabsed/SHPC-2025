@@ -181,6 +181,17 @@ int main(int argc, char* argv[]) {
     }
     CHECK_CUDA(cudaSetDevice(local_rank % device_count));
 
+    // --- [추가 권장] 같은 노드 내 GPU끼리 직접 통신 허용 ---
+    for (int i = 0; i < device_count; ++i) {
+        if (i != (local_rank % device_count)) {
+            int can_access = 0;
+            cudaDeviceCanAccessPeer(&can_access, (local_rank % device_count), i);
+            if (can_access) {
+                cudaDeviceEnablePeerAccess(i, 0);
+            }
+        }
+    }
+
     int tp_rank = 0, tp_size = 1;
     MPI_Comm_rank(g_tp_comm, &tp_rank);
     MPI_Comm_size(g_tp_comm, &tp_size);

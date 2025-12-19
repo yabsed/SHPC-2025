@@ -683,51 +683,44 @@ Tensor load_and_slice_tensor(const std::string& name, SliceType slice_type, int 
 // ----------------------------------------------------------------------------
 // [REPLACED] tensor_allreduce_sum with Direct P2P Access
 // ----------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [OPTIMIZED] CUDA-Aware MPI Implementation
+// ----------------------------------------------------------------------------
 void tensor_allreduce_sum(Tensor& t, int rank, int world_size, cudaStream_t stream = 0) {
     if (world_size == 1) return;
 
-    // NOTE:
-    // The previous implementation attempted to all-reduce by exchanging raw device pointers
-    // between MPI ranks and doing direct loads from peer pointers in a CUDA kernel.
-    // That only works for multi-GPU within a *single process*. Under MPI (multi-process),
-    // raw device pointers from other ranks are invalid in this rank's address space unless
-    // CUDA IPC memory handles are used. That leads to cudaErrorIllegalAddress.
-    //
-    // For correctness and portability, do a host-staged MPI_Allreduce.
-    // (If your MPI is CUDA-aware, a direct device-pointer MPI_Allreduce would be faster.
-    //  This version prioritizes correctness.)
-    (void)rank;
-
-    const size_t count = t.size();
-    if (count == 0) return;
-
-    static thread_local float* h_buf = nullptr;
-    static thread_local size_t h_cap = 0;
-
-    if (h_cap < count) {
-        if (h_buf) {
-            CHECK_CUDA(cudaFreeHost(h_buf));
-        }
-        CHECK_CUDA(cudaMallocHost(&h_buf, count * sizeof(float)));
-        h_cap = count;
-    }
-
-    // D2H
-    CHECK_CUDA(cudaMemcpyAsync(h_buf, t.data(), count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    // 1. 스트림 동기화
+    // MPI는 기본적으로 CUDA Stream을 모르기 때문에, 
+    // MPI 호출 전에 현재 스트림의 커널 연산(데이터 생성)이 완료되었음을 보장해야 합니다.
     CHECK_CUDA(cudaStreamSynchronize(stream));
 
-    // MPI allreduce on host buffer (chunked to avoid int overflow)
+    float* d_ptr = t.data();
+    size_t total_count = t.size();
     size_t offset = 0;
-    while (offset < count) {
-        const size_t remaining = count - offset;
-        const int chunk = (int)std::min(remaining, (size_t)INT_MAX);
-        MPI_Allreduce(MPI_IN_PLACE, h_buf + offset, chunk, MPI_FLOAT, MPI_SUM, g_tp_comm);
-        offset += (size_t)chunk;
-    }
 
-    // H2D
-    CHECK_CUDA(cudaMemcpyAsync(t.data(), h_buf, count * sizeof(float), cudaMemcpyHostToDevice, stream));
-    CHECK_CUDA(cudaStreamSynchronize(stream));
+    // 2. CUDA-Aware MPI 호출 (Direct GPU Pointer)
+    // INT_MAX(약 20억 개) 이상의 요소가 있을 경우를 대비해 Chunking 루프 유지
+    // 하지만 호스트 버퍼가 아닌 GPU 포인터(d_ptr)를 직접 넘깁니다.
+    while (offset < total_count) {
+        size_t remaining = total_count - offset;
+        int chunk = (int)std::min(remaining, (size_t)INT_MAX);
+
+        // [핵심 변경 사항]
+        // MPI_IN_PLACE와 Device Pointer(d_ptr)를 직접 사용합니다.
+        // MPI 라이브러리가 내부적으로 GPU 메모리에 직접 접근하여 AllReduce를 수행합니다.
+        MPI_Allreduce(MPI_IN_PLACE, 
+                      d_ptr + offset,   // GPU Pointer offset
+                      chunk, 
+                      MPI_FLOAT, 
+                      MPI_SUM, 
+                      g_tp_comm);
+        
+        offset += chunk;
+    }
+    
+    // MPI_Allreduce는 Blocking 호출이므로, 함수가 반환되면 
+    // GPU 메모리에 결과가 써졌음이 보장됩니다. 
+    // 따라서 별도의 후속 동기화는 필요 없습니다.
 }
 
 // ============================================================================
