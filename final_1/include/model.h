@@ -17,6 +17,9 @@ public:
     
     // Forward pass
     void forward(const std::vector<int>& input_ids, Tensor& logits);
+
+    // Batched forward pass: input_ids is a device pointer to (batch * seq_len) int32 token ids.
+    void forward_batch(const int* input_ids_device, size_t batch, size_t seq_len, Tensor& logits, cudaStream_t stream = 0);
     
 private:
     std::unique_ptr<ModelLoader> loader_;
@@ -35,6 +38,10 @@ private:
     
     // RoPE
     std::unique_ptr<RotaryEmbedding> rotary_emb_;
+
+    // [TP 추가] MPI Rank information for Tensor Parallelism
+    int mpi_rank_;
+    int mpi_world_size_;
     
     // Helper functions
     void load_embeddings();

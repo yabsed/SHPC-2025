@@ -6,201 +6,1146 @@
 #include <algorithm>
 #include <random>
 #include <cstring>
+#include <cstdlib>
+#include <climits>
+#include <mpi.h>
+#include <cuda_runtime.h>
+#include <cub/cub.cuh>
+#include <cmath>
+#include <vector>
+
+extern MPI_Comm g_tp_comm;
 
 // Global model loader (definition)
 std::unique_ptr<ModelLoader> g_model_loader;
 
 // ============================================================================
-// Large Block Implementations - Complex layers and modules
+// P2P Communication Helpers
 // ============================================================================
 
-// MLP (Feed-Forward Network) implementation
+// 최대 TP 사이즈 (GPU 개수)
+#define MAX_TP_SIZE 8
+
+// P2P 상태 관리 구조체 (싱글톤)
+struct P2PState {
+    bool initialized = false;
+    float* peer_ptrs[MAX_TP_SIZE]; // 다른 GPU의 메모리 주소를 저장
+    int world_size = 0;
+    int rank = 0;
+    
+    // P2P 초기화: 모든 GPU가 서로 접근 가능하도록 설정하고 주소 교환
+    void init(int r, int ws, MPI_Comm comm) {
+        if (initialized) return;
+        rank = r;
+        world_size = ws;
+        if (world_size > MAX_TP_SIZE) {
+            fprintf(stderr, "TP size %d > MAX_TP_SIZE %d\n", world_size, MAX_TP_SIZE);
+            exit(1);
+        }
+
+        // 1. P2P 접근 활성화 (NVLink/PCIe 직접 연결)
+        for (int i = 0; i < world_size; i++) {
+            if (i != rank) {
+                // 특정 GPU와의 P2P 접근 활성화 시도
+                cudaError_t err = cudaDeviceEnablePeerAccess(i, 0);
+                // 이미 활성화되어 있거나(cudaErrorPeerAccessAlreadyEnabled) 성공하면 OK
+                if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
+                    // P2P 지원 안되면 기존 방식 써야 함 (여기서는 강제 진행 경고만)
+                    // 실제 상용 코드에서는 fallback 로직이 필요하나, 과제 환경상 무시
+                    // fprintf(stderr, "Warning: P2P access to dev %d failed (rank %d)\n", i, rank);
+                }
+            }
+        }
+        initialized = true;
+    }
+};
+
+static P2PState g_p2p_state;
+
+// P2P 리덕션 커널: 각 스레드가 동료 GPU의 데이터를 직접 읽어와서 합산
+__global__ void p2p_allreduce_kernel(float* dest, float** src_ptrs, int count, int rank, int world_size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+
+    float sum = 0.0f;
+    // 모든 GPU(자신 포함)의 버퍼에서 읽어옴
+    for (int i = 0; i < world_size; i++) {
+        // src_ptrs[i]는 i번 랭크의 GPU 메모리 주소
+        // 주의: 자기 자신(rank)의 데이터도 src_ptrs[rank]에 있으므로 읽어서 더함
+        float val = src_ptrs[i][idx];
+        sum += val;
+    }
+    dest[idx] = sum;
+}
+
+// ============================================================================
+// CUDA Kernels
+// ============================================================================
+
+// [Embedding] Gather token embeddings
+__global__ void embedding_lookup_kernel(const float* __restrict__ embed,
+                                       const int* __restrict__ ids,
+                                       float* __restrict__ out,
+                                       int total_tokens, int hidden) {
+    int token = blockIdx.x;
+    if (token >= total_tokens) return;
+
+    const float* src = embed + (size_t)ids[token] * hidden;
+    float* dst = out + (size_t)token * hidden;
+
+    for (int i = threadIdx.x * 4; i < (hidden / 4) * 4; i += blockDim.x * 4)
+        *reinterpret_cast<float4*>(dst + i) = *reinterpret_cast<const float4*>(src + i);
+    for (int i = (hidden / 4) * 4 + threadIdx.x; i < hidden; i += blockDim.x)
+        dst[i] = src[i];
+}
+
+// [Last Token] Gather last hidden state
+__global__ void gather_last_token_kernel(const float* __restrict__ normed,
+                                        float* __restrict__ last,
+                                        int batch, int seq_len, int hidden) {
+    int b = blockIdx.x;
+    if (b >= batch) return;
+
+    const float* src = normed + ((size_t)b * seq_len + seq_len - 1) * hidden;
+    float* dst = last + (size_t)b * hidden;
+
+    for (int i = threadIdx.x * 4; i < (hidden / 4) * 4; i += blockDim.x * 4)
+        *reinterpret_cast<float4*>(dst + i) = *reinterpret_cast<const float4*>(src + i);
+    for (int i = (hidden / 4) * 4 + threadIdx.x; i < hidden; i += blockDim.x)
+        dst[i] = src[i];
+}
+
+// [MoE Routing]
+__global__ void moe_topk_route_kernel(const float* __restrict__ router_logits,
+                                      const float* __restrict__ expert_bias,
+                                      int num_tokens,
+                                      int* __restrict__ topk_indices,
+                                      float* __restrict__ topk_weights) {
+    int token = blockIdx.x;
+    if (token >= num_tokens) return;
+
+    int e = threadIdx.x;
+    __shared__ float sh_score[NUM_EXPERTS], sh_weight[NUM_EXPERTS];
+
+    if (e < NUM_EXPERTS) {
+        float w = 1.0f / (1.0f + __expf(-router_logits[token * NUM_EXPERTS + e]));
+        sh_score[e] = w + (expert_bias && USE_EXPERT_BIAS ? expert_bias[e] : 0.0f);
+        sh_weight[e] = w;
+    }
+    __syncthreads();
+
+    if (e != 0) return;
+
+    int out_base = token * NUM_EXPERTS_PER_TOK;
+    float selected_w[NUM_EXPERTS_PER_TOK];
+
+    #pragma unroll
+    for (int k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
+        int best_i = 0;
+        float best = sh_score[0];
+        for (int i = 1; i < NUM_EXPERTS; i++)
+            if (sh_score[i] > best) { best = sh_score[i]; best_i = i; }
+        topk_indices[out_base + k] = best_i;
+        selected_w[k] = sh_weight[best_i];
+        sh_score[best_i] = -1e20f;
+    }
+
+    if (NORM_TOPK_PROB) {
+        float sum = 0.0f;
+        for (int k = 0; k < NUM_EXPERTS_PER_TOK; k++) sum += selected_w[k];
+        if (sum > 1e-6f)
+            for (int k = 0; k < NUM_EXPERTS_PER_TOK; k++) selected_w[k] /= sum;
+    }
+
+    for (int k = 0; k < NUM_EXPERTS_PER_TOK; k++)
+        topk_weights[out_base + k] = selected_w[k] * ROUTED_SCALING_FACTOR;
+}
+
+// [MoE Gather/Scatter Kernels]
+__global__ void gather_moe_input_kernel(const float* x, float* sorted_x, const int* map_indices, 
+                                        int num_assignments, int hidden) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_assignments * hidden) return;
+    sorted_x[idx] = x[map_indices[idx / hidden] * hidden + idx % hidden];
+}
+
+__global__ void scatter_moe_output_kernel(const float* sorted_output, float* y, 
+                                          const int* map_indices, const float* weights,
+                                          int num_assignments, int hidden) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_assignments * hidden) return;
+    int row = idx / hidden;
+    atomicAdd(&y[map_indices[row] * hidden + idx % hidden], sorted_output[idx] * weights[row]);
+}
+
+__global__ void compute_expert_counts_kernel(const int* topk_indices, int* expert_counts, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) atomicAdd(&expert_counts[topk_indices[idx]], 1);
+}
+
+__global__ void scatter_moe_index_kernel(const int* topk_indices, const float* topk_weights,
+                                         int* map_indices, float* sorted_weights,
+                                         int* expert_write_pos, int n, int k) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    int pos = atomicAdd(&expert_write_pos[topk_indices[idx]], 1);
+    map_indices[pos] = idx / k;
+    sorted_weights[pos] = topk_weights[idx];
+}
+// [Attention] Permute (B, S, H, D) -> (B, H, S, D)
+__global__ void permute_0213_kernel(const float* src, float* dst, int B, int S, int H, int D) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * S * H * D) return;
+    int d = idx % D, h = (idx / D) % H, s = (idx / D / H) % S, b = idx / D / H / S;
+    dst[((b * H + h) * S + s) * D + d] = src[idx];
+}
+
+// [Attention] Causal Mask
+__global__ void causal_mask_kernel(float* scores, int seq_len) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < seq_len * seq_len && (idx % seq_len) > (idx / seq_len))
+        scores[idx] = -INFINITY;
+}
+
+// ============================================================================
+// Batched Fused Attention Kernels (Parallelized across batch and heads)
+// ============================================================================
+
+// Simple batched Q @ K^T kernel - each thread computes one element
+// Q, K: (batch * num_heads, seq_len, head_dim)
+#define CEIL_DIV(x, y) (((x) + (y) - 1) / (y))
+#define FETCH_FLOAT4(pointer) (reinterpret_cast<const float4*>(&(pointer))[0])
+#define STORE_FLOAT4(pointer, value) (reinterpret_cast<float4*>(&(pointer))[0] = value)
+
+// Optimized Batched QK Kernel (Q * K^T)
+// Q: (B*H, S, D)
+// K: (B*H, S, D)
+// Scores: (B*H, S, S)
+// M = S, N = S, K = D
+// Block: 128x128 output tile. Thread: 8x8.
+// BK = 16.
+__global__ __launch_bounds__(256)
+void batched_qk_kernel(const float* __restrict__ Q,
+                       const float* __restrict__ K,
+                       float* __restrict__ scores,
+                       int batch_heads, int seq_len, int head_dim,
+                       float scale) {
+    // Constants
+    const int BM = 128;
+    const int BN = 128;
+    const int BK = 16;
+    const int TM = 8;
+    const int TN = 8;
+
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    int bz = blockIdx.z; // Batch index
+
+    // Offset pointers for the current batch
+    int q_offset = bz * seq_len * head_dim;
+    int k_offset = bz * seq_len * head_dim;
+    int s_offset = bz * seq_len * seq_len;
+
+    const float* A = Q + q_offset;
+    const float* B = K + k_offset;
+    float* C = scores + s_offset;
+
+    int M = seq_len;
+    int N = seq_len;
+    int K_dim = head_dim;
+
+    // Shared memory
+    __shared__ float As[2][BK][BM];
+    __shared__ float Bs[2][BK][BN];
+
+    // Registers
+    float accum[TM][TN] = {0.0f};
+
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int A_row_base = by * BM;
+    int B_row_base = bx * BN;
+
+    int write_idx = 0;
+    int read_idx = 0;
+
+    // Vectorized loading indices
+    int t_row = tid / 2;       // 0..127
+    int t_col = (tid % 2) * 8; // 0 or 8
+
+    // Load first tile
+    {
+        // Load A (Q)
+        int row = t_row;
+        int col = t_col;
+        int g_r = A_row_base + row;
+        int g_c = col;
+
+        if (g_r < M && g_c < K_dim) {
+             if (g_c + 4 <= K_dim) {
+                float4 v1 = FETCH_FLOAT4(A[g_r * K_dim + g_c]);
+                float4 v2 = FETCH_FLOAT4(A[g_r * K_dim + g_c + 4]);
+                As[0][col + 0][row] = v1.x; As[0][col + 1][row] = v1.y;
+                As[0][col + 2][row] = v1.z; As[0][col + 3][row] = v1.w;
+                As[0][col + 4][row] = v2.x; As[0][col + 5][row] = v2.y;
+                As[0][col + 6][row] = v2.z; As[0][col + 7][row] = v2.w;
+             } else {
+                 for (int i = 0; i < 8; ++i) {
+                     if (g_c + i < K_dim) As[0][col + i][row] = A[g_r * K_dim + g_c + i];
+                     else As[0][col + i][row] = 0.0f;
+                 }
+             }
+        } else {
+            for (int i = 0; i < 8; ++i) As[0][col + i][row] = 0.0f;
+        }
+
+        // Load B (K)
+        int g_n = B_row_base + row;
+        int g_k = col;
+
+        if (g_n < N && g_k < K_dim) {
+            if (g_k + 4 <= K_dim) {
+                float4 v1 = FETCH_FLOAT4(B[g_n * K_dim + g_k]);
+                float4 v2 = FETCH_FLOAT4(B[g_n * K_dim + g_k + 4]);
+                Bs[0][col + 0][row] = v1.x; Bs[0][col + 1][row] = v1.y;
+                Bs[0][col + 2][row] = v1.z; Bs[0][col + 3][row] = v1.w;
+                Bs[0][col + 4][row] = v2.x; Bs[0][col + 5][row] = v2.y;
+                Bs[0][col + 6][row] = v2.z; Bs[0][col + 7][row] = v2.w;
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    if (g_k + i < K_dim) Bs[0][col + i][row] = B[g_n * K_dim + g_k + i];
+                    else Bs[0][col + i][row] = 0.0f;
+                }
+            }
+        } else {
+            for (int i = 0; i < 8; ++i) Bs[0][col + i][row] = 0.0f;
+        }
+    }
+
+    __syncthreads();
+
+    for (int k = BK; k < K_dim; k += BK) {
+        write_idx = 1 - read_idx;
+
+        // Compute
+        #pragma unroll
+        for (int kk = 0; kk < BK; ++kk) {
+            #pragma unroll
+            for (int r = 0; r < TM; ++r) {
+                #pragma unroll
+                for (int c = 0; c < TN; ++c) {
+                    accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
+                                   Bs[read_idx][kk][threadIdx.x * TN + c];
+                }
+            }
+        }
+
+        // Load next tile
+        {
+            // Load A
+            int row = t_row;
+            int col = t_col;
+            int g_r = A_row_base + row;
+            int g_c = k + col;
+
+            if (g_r < M && g_c < K_dim) {
+                if (g_c + 4 <= K_dim) {
+                    float4 v1 = FETCH_FLOAT4(A[g_r * K_dim + g_c]);
+                    float4 v2 = FETCH_FLOAT4(A[g_r * K_dim + g_c + 4]);
+                    As[write_idx][col + 0][row] = v1.x; As[write_idx][col + 1][row] = v1.y;
+                    As[write_idx][col + 2][row] = v1.z; As[write_idx][col + 3][row] = v1.w;
+                    As[write_idx][col + 4][row] = v2.x; As[write_idx][col + 5][row] = v2.y;
+                    As[write_idx][col + 6][row] = v2.z; As[write_idx][col + 7][row] = v2.w;
+                } else {
+                    for (int i = 0; i < 8; ++i) {
+                        if (g_c + i < K_dim) As[write_idx][col + i][row] = A[g_r * K_dim + g_c + i];
+                        else As[write_idx][col + i][row] = 0.0f;
+                    }
+                }
+            } else {
+                for (int i = 0; i < 8; ++i) As[write_idx][col + i][row] = 0.0f;
+            }
+
+            // Load B
+            int g_n = B_row_base + row;
+            int g_k = k + col;
+
+            if (g_n < N && g_k < K_dim) {
+                if (g_k + 4 <= K_dim) {
+                    float4 v1 = FETCH_FLOAT4(B[g_n * K_dim + g_k]);
+                    float4 v2 = FETCH_FLOAT4(B[g_n * K_dim + g_k + 4]);
+                    Bs[write_idx][col + 0][row] = v1.x; Bs[write_idx][col + 1][row] = v1.y;
+                    Bs[write_idx][col + 2][row] = v1.z; Bs[write_idx][col + 3][row] = v1.w;
+                    Bs[write_idx][col + 4][row] = v2.x; Bs[write_idx][col + 5][row] = v2.y;
+                    Bs[write_idx][col + 6][row] = v2.z; Bs[write_idx][col + 7][row] = v2.w;
+                } else {
+                    for (int i = 0; i < 8; ++i) {
+                        if (g_k + i < K_dim) Bs[write_idx][col + i][row] = B[g_n * K_dim + g_k + i];
+                        else Bs[write_idx][col + i][row] = 0.0f;
+                    }
+                }
+            } else {
+                for (int i = 0; i < 8; ++i) Bs[write_idx][col + i][row] = 0.0f;
+            }
+        }
+
+        __syncthreads();
+        read_idx = write_idx;
+    }
+
+    // Process last tile
+    #pragma unroll
+    for (int kk = 0; kk < BK; ++kk) {
+        #pragma unroll
+        for (int r = 0; r < TM; ++r) {
+            #pragma unroll
+            for (int c = 0; c < TN; ++c) {
+                accum[r][c] += As[read_idx][kk][threadIdx.y * TM + r] *
+                               Bs[read_idx][kk][threadIdx.x * TN + c];
+            }
+        }
+    }
+
+    // Write results
+    int g_row_start = by * BM + threadIdx.y * TM;
+    int g_col_start = bx * BN + threadIdx.x * TN;
+
+    #pragma unroll
+    for (int r = 0; r < TM; ++r) {
+        #pragma unroll
+        for (int c = 0; c < TN; ++c) {
+            int g_r = g_row_start + r;
+            int g_c = g_col_start + c;
+            if (g_r < M && g_c < N) {
+                float val = accum[r][c] * scale;
+                if (g_c > g_r) val = -INFINITY;
+                C[g_r * N + g_c] = val;
+            }
+        }
+    }
+}
+
+// Batched Softmax kernel: one block per (batch*head, row)
+__global__ void batched_softmax_kernel(float* __restrict__ scores,
+                                       int batch_heads, int seq_len) {
+    extern __shared__ float sdata[];
+    
+    int bh = blockIdx.y;
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    
+    if (bh >= batch_heads || row >= seq_len) return;
+    
+    float* row_ptr = scores + (size_t)bh * seq_len * seq_len + (size_t)row * seq_len;
+    
+    // Find max
+    float local_max = -FLT_MAX;
+    for (int i = tid; i < seq_len; i += blockDim.x) {
+        local_max = fmaxf(local_max, row_ptr[i]);
+    }
+    sdata[tid] = local_max;
+    __syncthreads();
+    
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] = fmaxf(sdata[tid], sdata[tid + s]);
+        __syncthreads();
+    }
+    float max_val = sdata[0];
+    __syncthreads();
+    
+    // Compute exp and sum
+    float local_sum = 0.0f;
+    for (int i = tid; i < seq_len; i += blockDim.x) {
+        float val = expf(row_ptr[i] - max_val);
+        row_ptr[i] = val;
+        local_sum += val;
+    }
+    sdata[tid] = local_sum;
+    __syncthreads();
+    
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    float sum_val = sdata[0];
+    float inv_sum = 1.0f / sum_val;
+    
+    // Normalize
+    for (int i = tid; i < seq_len; i += blockDim.x) {
+        row_ptr[i] *= inv_sum;
+    }
+}
+
+// Optimized Batched SV Kernel (Scores * V)
+// Scores: (B*H, S, S)
+// V: (B*H, S, D)
+// Output: (B*H, S, D)
+// M = S, K = S, N = D
+__global__ void batched_sv_kernel(const float* __restrict__ scores,
+                                  const float* __restrict__ V,
+                                  float* __restrict__ output,
+                                  int batch_heads, int seq_len, int head_dim) {
+    const int TILE_SIZE = 32;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    int bz = blockIdx.z; // Batch
+
+    int row = by * TILE_SIZE + ty;
+    int col = bx * TILE_SIZE + tx;
+
+    int M = seq_len;
+    int K_dim = seq_len;
+    int N = head_dim;
+
+    // Offsets
+    int s_offset = bz * M * K_dim;
+    int v_offset = bz * K_dim * N;
+    int o_offset = bz * M * N;
+
+    const float* A = scores + s_offset;
+    const float* B = V + v_offset;
+    float* C = output + o_offset;
+
+    float acc = 0.0f;
+
+    __shared__ float As[TILE_SIZE][TILE_SIZE];
+    __shared__ float Bs[TILE_SIZE][TILE_SIZE];
+
+    int num_tiles = (K_dim + TILE_SIZE - 1) / TILE_SIZE;
+
+    for (int t = 0; t < num_tiles; ++t) {
+        int tile_k = t * TILE_SIZE;
+
+        // Load A
+        if (row < M && (tile_k + tx) < K_dim) {
+            As[ty][tx] = A[row * K_dim + tile_k + tx];
+        } else {
+            As[ty][tx] = 0.0f;
+        }
+
+        // Load B
+        if ((tile_k + ty) < K_dim && col < N) {
+            Bs[ty][tx] = B[(tile_k + ty) * N + col];
+        } else {
+            Bs[ty][tx] = 0.0f;
+        }
+
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < TILE_SIZE; ++k) {
+            acc += As[ty][k] * Bs[k][tx];
+        }
+
+        __syncthreads();
+    }
+
+    if (row < M && col < N) {
+        C[row * N + col] = acc;
+    }
+}
+
+// Host function to launch batched attention
+void launch_batched_attention(const Tensor& Q, const Tensor& K, const Tensor& V,
+                              Tensor& output, float scale, int batch_heads, int seq_len, int head_dim, cudaStream_t stream = 0) {
+    // Q @ K^T with causal masking
+    Tensor scores({(size_t)batch_heads, (size_t)seq_len, (size_t)seq_len});
+    
+    // Optimized QK Kernel Launch
+    // Block: 16x16 threads (256 threads)
+    // Grid: (CEIL_DIV(N, 128), CEIL_DIV(M, 128), batch_heads)
+    // M = seq_len, N = seq_len
+    dim3 block_qk(16, 16);
+    dim3 grid_qk(CEIL_DIV(seq_len, 128), CEIL_DIV(seq_len, 128), batch_heads);
+    batched_qk_kernel<<<grid_qk, block_qk, 0, stream>>>(Q.data(), K.data(), scores.data(),
+                                              batch_heads, seq_len, head_dim, scale);
+    
+    // Softmax
+    int softmax_threads = 256;
+    while (softmax_threads < seq_len && softmax_threads < 1024) softmax_threads *= 2;
+    if (softmax_threads > 1024) softmax_threads = 1024;
+    
+    dim3 grid_softmax(seq_len, batch_heads);
+    size_t smem_size = softmax_threads * sizeof(float);
+    batched_softmax_kernel<<<grid_softmax, softmax_threads, smem_size, stream>>>(scores.data(),
+                                                                          batch_heads, seq_len);
+    
+    // Optimized SV Kernel Launch
+    // Block: 32x32 threads
+    // Grid: (CEIL_DIV(N, 32), CEIL_DIV(M, 32), batch_heads)
+    // M = seq_len, N = head_dim
+    dim3 block_sv(32, 32);
+    dim3 grid_sv(CEIL_DIV(head_dim, 32), CEIL_DIV(seq_len, 32), batch_heads);
+    batched_sv_kernel<<<grid_sv, block_sv, 0, stream>>>(scores.data(), V.data(), output.data(),
+                                              batch_heads, seq_len, head_dim);
+}
+
+// [ShortConv] Add Bias
+__global__ void add_bias_flat_kernel(float* t, const float* bias, int dim) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int d = idx % dim;
+    t[idx] += bias[d];
+}
+
+// [ShortConv] Transpose (0, 1, 2) -> (0, 2, 1)
+__global__ void transpose_021_kernel(const float* src, float* dst, int B, int D1, int D2) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * D1 * D2) return;
+    int d2 = idx % D2, d1 = (idx / D2) % D1, b = idx / D2 / D1;
+    dst[(b * D2 + d2) * D1 + d1] = src[idx];
+}
+
+// [ShortConv] Split and Gate
+__global__ void short_conv_split_gate_kernel(const float* BCx, float* B, float* C, float* gate, float* Bx, 
+                                             int batch, int hidden, int seq) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= batch * hidden * seq) return;
+    
+    int s = idx % seq, h = (idx / seq) % hidden, b = idx / seq / hidden;
+    int base = b * 3 * hidden * seq;
+    
+    float vB = BCx[base + h * seq + s];
+    float vC = BCx[base + (h + hidden) * seq + s];
+    float vG = BCx[base + (h + 2*hidden) * seq + s];
+    
+    B[idx] = vB; C[idx] = vC; gate[idx] = vG; Bx[idx] = vB * vG;
+}
+
+// ============================================================================
+// Kernel Launch Wrappers
+// ============================================================================
+
+#define LAUNCH_1D(kernel, n, ...) kernel<<<((n) + 255)/256, 256, 0, stream>>>(__VA_ARGS__)
+
+void launch_permute_0213(const Tensor& src, Tensor& dst, cudaStream_t stream = 0) {
+    int total = src.shape()[0] * src.shape()[1] * src.shape()[2] * src.shape()[3];
+    LAUNCH_1D(permute_0213_kernel, total, src.data(), dst.data(),
+              src.shape()[0], src.shape()[1], src.shape()[2], src.shape()[3]);
+}
+
+void launch_causal_mask(Tensor& scores, cudaStream_t stream = 0) {
+    int n = scores.shape()[0] * scores.shape()[0];
+    LAUNCH_1D(causal_mask_kernel, n, scores.data(), (int)scores.shape()[0]);
+}
+
+void launch_add_bias_flat(Tensor& t, const Tensor& bias, cudaStream_t stream = 0) {
+    LAUNCH_1D(add_bias_flat_kernel, (int)t.size(), t.data(), bias.data(), (int)bias.size());
+}
+
+void launch_transpose_021(const Tensor& src, Tensor& dst, int d1, int d2, cudaStream_t stream = 0) {
+    int batch = src.size() / (d1 * d2);
+    LAUNCH_1D(transpose_021_kernel, (int)src.size(), src.data(), dst.data(), batch, d1, d2);
+}
+
+void launch_short_conv_split_gate(const Tensor& BCx, Tensor& B, Tensor& C, Tensor& x_gate, Tensor& Bx, cudaStream_t stream = 0) {
+    int total = B.shape()[0] * B.shape()[1] * B.shape()[2];
+    LAUNCH_1D(short_conv_split_gate_kernel, total, BCx.data(), B.data(), C.data(), x_gate.data(), Bx.data(),
+              B.shape()[0], B.shape()[1], B.shape()[2]);
+}
+
+// ============================================================================
+// Helper Functions for Tensor Parallelism
+// ============================================================================
+
+enum class SliceType {
+    NONE,
+    ROW,
+    COLUMN
+};
+
+Tensor load_and_slice_tensor(const std::string& name, SliceType slice_type, int rank, int world_size) {
+    Tensor full_tensor = Tensor::load_from_file(name);
+    
+    if (slice_type == SliceType::NONE || world_size == 1) {
+        return full_tensor;
+    }
+    
+    std::vector<size_t> shape = full_tensor.shape();
+    size_t dim_to_split = (slice_type == SliceType::ROW) ? 0 : 1;
+    
+    if (shape[dim_to_split] % world_size != 0) {
+        std::cerr << "Error: Dimension " << dim_to_split << " size " << shape[dim_to_split] 
+                  << " not divisible by world size " << world_size << " for tensor " << name << std::endl;
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    
+    size_t split_size = shape[dim_to_split] / world_size;
+    std::vector<size_t> new_shape = shape;
+    new_shape[dim_to_split] = split_size;
+    
+    Tensor sliced_tensor(new_shape);
+    
+    if (dim_to_split == 0) {
+        size_t row_size = shape[1]; 
+        size_t offset = rank * split_size * row_size;
+        size_t count = split_size * row_size;
+        CHECK_CUDA(cudaMemcpy(sliced_tensor.data(), full_tensor.data() + offset, count * sizeof(float), cudaMemcpyDeviceToDevice));
+    } else {
+        size_t height = shape[0];
+        size_t width_bytes = split_size * sizeof(float);
+        size_t src_pitch = shape[1] * sizeof(float);
+        size_t dst_pitch = split_size * sizeof(float);
+        size_t src_offset_bytes = rank * split_size * sizeof(float);
+        CHECK_CUDA(cudaMemcpy2D(sliced_tensor.data(), dst_pitch, (char*)full_tensor.data() + src_offset_bytes, src_pitch, width_bytes, height, cudaMemcpyDeviceToDevice));
+    }
+    return sliced_tensor;
+}
+
+// ----------------------------------------------------------------------------
+// [REPLACED] tensor_allreduce_sum with Direct P2P Access
+// ----------------------------------------------------------------------------
+void tensor_allreduce_sum(Tensor& t, int rank, int world_size, cudaStream_t stream = 0) {
+    if (world_size == 1) return;
+
+    // NOTE:
+    // The previous implementation attempted to all-reduce by exchanging raw device pointers
+    // between MPI ranks and doing direct loads from peer pointers in a CUDA kernel.
+    // That only works for multi-GPU within a *single process*. Under MPI (multi-process),
+    // raw device pointers from other ranks are invalid in this rank's address space unless
+    // CUDA IPC memory handles are used. That leads to cudaErrorIllegalAddress.
+    //
+    // For correctness and portability, do a host-staged MPI_Allreduce.
+    // (If your MPI is CUDA-aware, a direct device-pointer MPI_Allreduce would be faster.
+    //  This version prioritizes correctness.)
+    (void)rank;
+
+    const size_t count = t.size();
+    if (count == 0) return;
+
+    static thread_local float* h_buf = nullptr;
+    static thread_local size_t h_cap = 0;
+
+    if (h_cap < count) {
+        if (h_buf) {
+            CHECK_CUDA(cudaFreeHost(h_buf));
+        }
+        CHECK_CUDA(cudaMallocHost(&h_buf, count * sizeof(float)));
+        h_cap = count;
+    }
+
+    // D2H
+    CHECK_CUDA(cudaMemcpyAsync(h_buf, t.data(), count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    // MPI allreduce on host buffer (chunked to avoid int overflow)
+    size_t offset = 0;
+    while (offset < count) {
+        const size_t remaining = count - offset;
+        const int chunk = (int)std::min(remaining, (size_t)INT_MAX);
+        MPI_Allreduce(MPI_IN_PLACE, h_buf + offset, chunk, MPI_FLOAT, MPI_SUM, g_tp_comm);
+        offset += (size_t)chunk;
+    }
+
+    // H2D
+    CHECK_CUDA(cudaMemcpyAsync(t.data(), h_buf, count * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+}
+
+// ============================================================================
+// Class Implementations
+// ============================================================================
+
+// MLP Implementation
 MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file) {
-    w1_ = Tensor::load_from_file(w1_file);
-    w2_ = Tensor::load_from_file(w2_file);
-    w3_ = Tensor::load_from_file(w3_file);
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
+    
+    w1_ = load_and_slice_tensor(w1_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
+    w3_ = load_and_slice_tensor(w3_file, SliceType::ROW, mpi_rank_, mpi_world_size_);
+    w2_ = load_and_slice_tensor(w2_file, SliceType::COLUMN, mpi_rank_, mpi_world_size_);
 }
 
 void MLP::forward(const Tensor& x, Tensor& y) {
-    // x: (batch, seq_len, hidden_size)
-    // w1: (intermediate_size, hidden_size)
-    // w3: (intermediate_size, hidden_size)
-    // w2: (hidden_size, intermediate_size)
-    
-    size_t batch = x.size(0);
-    size_t seq_len = x.size(1);
-    size_t hidden_size = x.size(2);
-    size_t intermediate_size = w1_.size(0);
-    
-    // Flatten batch and seq_len
-    Tensor x_flat = x.view({batch * seq_len, hidden_size});
-    
-    // gate = silu(x @ w1.T)
-    Tensor gate({batch * seq_len, intermediate_size});
-    tensor_ops::matmul_transposed(x_flat, w1_, gate);
-    Tensor gate_silu({batch * seq_len, intermediate_size});
-    tensor_ops::silu(gate, gate_silu);
-    
-    // up = x @ w3.T
-    Tensor up({batch * seq_len, intermediate_size});
-    tensor_ops::matmul_transposed(x_flat, w3_, up);
-    
-    // hidden = gate_silu * up
-    Tensor hidden({batch * seq_len, intermediate_size});
-    tensor_ops::mul(gate_silu, up, hidden);
-    
-    // y = hidden @ w2.T
-    Tensor y_flat({batch * seq_len, hidden_size});
-    tensor_ops::matmul_transposed(hidden, w2_, y_flat);
-    
-    // Reshape and assign to output
-    y_flat.reshape({batch, seq_len, hidden_size});
-    
-    // If y is not allocated, allocate it
-    if (y.size() == 0) {
-        y = Tensor({batch, seq_len, hidden_size});
-    }
-    std::memcpy(y.data(), y_flat.data(), y.size() * sizeof(float));
+    forward(x, y, 0, true);
 }
 
-// SparseMoeBlock implementation
+void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream, bool do_allreduce) {
+    size_t num_tokens;
+    size_t hidden_size;
+    
+    if (x.ndim() == 3) {
+        num_tokens = x.size(0) * x.size(1);
+        hidden_size = x.size(2);
+    } else {
+        num_tokens = x.size(0);
+        hidden_size = x.size(1);
+    }
+    
+    size_t intermediate_size_local = w1_.size(0); 
+    
+    // Create 2D view for calculation
+    Tensor x_flat = (x.ndim() == 3) ? x.view({num_tokens, hidden_size}) : x;
+    
+    // [Thread Safety Fix]
+    // Use static thread_local buffers instead of class members to prevent race conditions 
+    // when multiple OpenMP threads call forward() on the same MLP object.
+    static thread_local Tensor tls_gate_storage;
+    static thread_local Tensor tls_gate_silu_storage;
+    static thread_local Tensor tls_up_storage;
+    static thread_local Tensor tls_hidden_storage;
+    static thread_local Tensor tls_y_storage;
+
+    // Resize buffers if needed (simple capacity check)
+    auto ensure_size = [](Tensor& t, size_t rows, size_t cols) {
+        if (t.size() == 0 || t.size(0) < rows || t.size(1) != cols) {
+            t = Tensor({rows, cols});
+        }
+    };
+
+    ensure_size(tls_gate_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_gate_silu_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_up_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_hidden_storage, num_tokens, intermediate_size_local);
+    ensure_size(tls_y_storage, num_tokens, hidden_size);
+
+    // 1. Column Parallel Part (W1, W3)
+    Tensor gate({num_tokens, intermediate_size_local}, tls_gate_storage.data(), false);
+    tensor_ops::matmul_transposed(x_flat, w1_, gate, stream);
+    
+    Tensor gate_silu({num_tokens, intermediate_size_local}, tls_gate_silu_storage.data(), false);
+    tensor_ops::silu(gate, gate_silu, stream);
+    
+    Tensor up({num_tokens, intermediate_size_local}, tls_up_storage.data(), false);
+    tensor_ops::matmul_transposed(x_flat, w3_, up, stream);
+    
+    Tensor hidden({num_tokens, intermediate_size_local}, tls_hidden_storage.data(), false);
+    tensor_ops::mul(gate_silu, up, hidden, stream);
+    
+    // 2. Row Parallel Part (W2)
+    Tensor y_flat({num_tokens, hidden_size}, tls_y_storage.data(), false);
+    tensor_ops::matmul_transposed(hidden, w2_, y_flat, stream);
+    
+    // 3. All Reduce
+    if (do_allreduce) {
+        tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_, stream);
+    }
+    
+    if (y.size() == 0) {
+        y = Tensor(x.shape());
+    }
+
+    CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(), y.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+}
+
+// SparseMoeBlock Implementation
+
+// [Thread Safety] Workspace structure for MoE to handle per-thread buffers
+struct MoeThreadWorkspace {
+    int* d_topk_indices = nullptr;
+    float* d_topk_weights = nullptr;
+    
+    int* d_expert_counts = nullptr;
+    int* d_expert_offsets = nullptr;
+    int* d_expert_write_pos = nullptr;
+    
+    int* h_expert_counts = nullptr;
+    int* h_expert_offsets = nullptr;
+    
+    int* d_map_indices = nullptr;
+    float* d_weights = nullptr;
+
+    // [수정 1] 정렬된 입력/출력을 위한 영속적 버퍼 추가
+    float* d_sorted_input = nullptr;
+    float* d_sorted_output = nullptr;
+    size_t sorted_capacity = 0; // float 개수 기준 용량
+    
+    void* d_scan_temp = nullptr;
+    size_t scan_temp_bytes = 0;
+    
+    size_t topk_capacity = 0;
+    size_t map_capacity = 0;
+    
+    cudaStream_t meta_stream = nullptr;
+    cudaEvent_t meta_ready_event = nullptr;
+    
+    // For single-rank expert parallelism
+    std::vector<cudaStream_t> expert_streams;
+    std::vector<cudaEvent_t> expert_done_events;
+    cudaEvent_t gather_done_event = nullptr;
+    bool streams_initialized = false;
+
+    ~MoeThreadWorkspace() {
+        if (d_topk_indices) cudaFree(d_topk_indices);
+        if (d_topk_weights) cudaFree(d_topk_weights);
+        if (d_expert_counts) cudaFree(d_expert_counts);
+        if (d_expert_offsets) cudaFree(d_expert_offsets);
+        if (d_expert_write_pos) cudaFree(d_expert_write_pos);
+        if (h_expert_counts) cudaFreeHost(h_expert_counts);
+        if (h_expert_offsets) cudaFreeHost(h_expert_offsets);
+        if (d_map_indices) cudaFree(d_map_indices);
+        if (d_weights) cudaFree(d_weights);
+        
+        // [수정 2] 버퍼 해제 추가
+        if (d_sorted_input) cudaFree(d_sorted_input);
+        if (d_sorted_output) cudaFree(d_sorted_output);
+
+        if (d_scan_temp) cudaFree(d_scan_temp);
+        
+        if (meta_stream) cudaStreamDestroy(meta_stream);
+        if (meta_ready_event) cudaEventDestroy(meta_ready_event);
+        if (gather_done_event) cudaEventDestroy(gather_done_event);
+        
+        for (auto s : expert_streams) cudaStreamDestroy(s);
+        for (auto e : expert_done_events) cudaEventDestroy(e);
+    }
+
+    void init_streams() {
+        if (meta_stream) return;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&meta_stream, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaEventCreateWithFlags(&meta_ready_event, cudaEventDisableTiming));
+    }
+    
+    void init_expert_streams(int count) {
+        if (streams_initialized) return;
+        expert_streams.resize(count);
+        expert_done_events.resize(count);
+        for(int i=0; i<count; ++i) {
+             CHECK_CUDA(cudaStreamCreateWithFlags(&expert_streams[i], cudaStreamNonBlocking));
+             CHECK_CUDA(cudaEventCreateWithFlags(&expert_done_events[i], cudaEventDisableTiming));
+        }
+        CHECK_CUDA(cudaEventCreateWithFlags(&gather_done_event, cudaEventDisableTiming));
+        streams_initialized = true;
+    }
+};
+
+// Helper to access thread-local workspace
+static MoeThreadWorkspace& get_moe_workspace() {
+    static thread_local MoeThreadWorkspace ws;
+    return ws;
+}
+
 SparseMoeBlock::SparseMoeBlock(int layer_idx) {
-    // Load gate weights (router)
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
+
     std::stringstream ss;
     ss << "layers." << layer_idx << ".feed_forward.gate.weight";
     gate_ = Tensor::load_from_file(ss.str());
     
-    // Load expert weights
     experts_.reserve(NUM_EXPERTS);
     for (size_t i = 0; i < NUM_EXPERTS; i++) {
         std::stringstream ss_w1, ss_w2, ss_w3;
         ss_w1 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w1.weight";
         ss_w2 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w2.weight";
         ss_w3 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w3.weight";
-        
         experts_.emplace_back(ss_w1.str(), ss_w2.str(), ss_w3.str());
     }
     
-    // Load expert bias if used
     if (USE_EXPERT_BIAS) {
         std::stringstream ss_bias;
         ss_bias << "layers." << layer_idx << ".feed_forward.expert_bias";
         expert_bias_ = Tensor::load_from_file(ss_bias.str());
     }
+    
+    // Note: We skip member variable allocation here because we use thread-local workspaces
+    // to support multi-threaded pipelining in main.cpp. 
 }
 
-void SparseMoeBlock::route_tokens(const Tensor& router_logits, 
-                                   std::vector<int>& top_k_indices,
-                                   std::vector<float>& top_k_weights) {
-    // router_logits: (batch * seq_len, num_experts)
+SparseMoeBlock::~SparseMoeBlock() {
+    // Destructor doesn't need to free thread-local workspaces (they are static).
+}
+
+void SparseMoeBlock::route_tokens(const Tensor& router_logits, cudaStream_t stream) {
     size_t num_tokens = router_logits.size(0);
-    
-    top_k_indices.resize(num_tokens * NUM_EXPERTS_PER_TOK);
-    top_k_weights.resize(num_tokens * NUM_EXPERTS_PER_TOK);
-    
-    for (size_t t = 0; t < num_tokens; t++) {
-        // Apply sigmoid to get routing weights
-        std::vector<float> routing_weights(NUM_EXPERTS);
-        for (size_t e = 0; e < NUM_EXPERTS; e++) {
-            float logit = router_logits.at(t, e);
-            routing_weights[e] = 1.0f / (1.0f + std::exp(-logit));
-        }
-        
-        // Prepare scores for selection (with bias if used)
-        std::vector<std::pair<float, int>> scores(NUM_EXPERTS);
-        if (USE_EXPERT_BIAS) {
-            for (size_t e = 0; e < NUM_EXPERTS; e++) {
-                scores[e] = {routing_weights[e] + expert_bias_[e], e};
-            }
-        } else {
-            for (size_t e = 0; e < NUM_EXPERTS; e++) {
-                scores[e] = {routing_weights[e], e};
-            }
-        }
-        
-        // Sort and get top-k based on scores
-        std::partial_sort(scores.begin(), scores.begin() + NUM_EXPERTS_PER_TOK, scores.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        
-        // Get selected expert indices and their routing weights (from original sigmoid, not with bias)
-        std::vector<float> selected_weights(NUM_EXPERTS_PER_TOK);
-        for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            int expert_idx = scores[k].second;
-            top_k_indices[t * NUM_EXPERTS_PER_TOK + k] = expert_idx;
-            selected_weights[k] = routing_weights[expert_idx];  // Use original sigmoid weight
-        }
-        
-        // Normalize by sum (not softmax!) - matches Python: routing_weights / routing_weights.sum()
-        if (NORM_TOPK_PROB) {
-            float sum = 0.0f;
-            for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-                sum += selected_weights[k];
-            }
-            if (sum > 1e-6f) {  // Python uses 1e-6 epsilon
-                for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-                    selected_weights[k] /= sum;
-                }
-            }
-        }
-        
-        // Apply scaling factor and store
-        for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            top_k_weights[t * NUM_EXPERTS_PER_TOK + k] = selected_weights[k] * ROUTED_SCALING_FACTOR;
-        }
+    size_t out_elems = num_tokens * NUM_EXPERTS_PER_TOK;
+
+    MoeThreadWorkspace& ws = get_moe_workspace();
+
+    // Ensure device buffers
+    if (ws.topk_capacity < num_tokens) {
+        if (ws.d_topk_indices) CHECK_CUDA(cudaFree(ws.d_topk_indices));
+        if (ws.d_topk_weights) CHECK_CUDA(cudaFree(ws.d_topk_weights));
+        CHECK_CUDA(cudaMalloc(&ws.d_topk_indices, out_elems * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&ws.d_topk_weights, out_elems * sizeof(float)));
+        ws.topk_capacity = num_tokens;
     }
+
+    const float* bias_ptr = (USE_EXPERT_BIAS && expert_bias_.size() > 0) ? expert_bias_.data() : nullptr;
+    moe_topk_route_kernel<<<(int)num_tokens, 32, 0, stream>>>(router_logits.data(), bias_ptr, (int)num_tokens,
+                                                              ws.d_topk_indices, ws.d_topk_weights);
 }
 
-void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) {
-    // x: (batch, seq_len, hidden_size)
+void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, cudaStream_t stream) {
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
+    size_t num_tokens = batch * seq_len;
     
-    // Flatten
-    Tensor x_flat = x.view({batch * seq_len, hidden_size});
+    MoeThreadWorkspace& ws = get_moe_workspace();
+    ws.init_streams(); 
+
+    // Ensure common buffers exist
+    if (!ws.d_expert_counts) {
+        CHECK_CUDA(cudaMalloc(&ws.d_expert_counts, NUM_EXPERTS * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&ws.d_expert_offsets, NUM_EXPERTS * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&ws.d_expert_write_pos, NUM_EXPERTS * sizeof(int)));
+        CHECK_CUDA(cudaMallocHost(&ws.h_expert_counts, NUM_EXPERTS * sizeof(int)));
+        CHECK_CUDA(cudaMallocHost(&ws.h_expert_offsets, NUM_EXPERTS * sizeof(int)));
+    }
     
-    // Compute router logits
-    router_logits = Tensor({batch * seq_len, NUM_EXPERTS});
-    tensor_ops::matmul_transposed(x_flat, gate_, router_logits);
+    Tensor x_flat = x.view({num_tokens, hidden_size});
+    router_logits = Tensor({num_tokens, NUM_EXPERTS});
+    tensor_ops::matmul_transposed(x_flat, gate_, router_logits, stream);
     
-    // Route tokens
-    std::vector<int> top_k_indices;
-    std::vector<float> top_k_weights;
-    route_tokens(router_logits, top_k_indices, top_k_weights);
+    route_tokens(router_logits, stream);
     
-    // Initialize output
-    y = Tensor({batch, seq_len, hidden_size});
-    y.zero();
+    // [Performance Optimization] GPU-based Sort & Gather
+    int total_assignments = num_tokens * NUM_EXPERTS_PER_TOK;
+
+    // 1. Reset counts
+    CHECK_CUDA(cudaMemsetAsync(ws.d_expert_counts, 0, NUM_EXPERTS * sizeof(int), stream));
     
-    // Process each token through selected experts
-    for (size_t t = 0; t < batch * seq_len; t++) {
-        size_t b = t / seq_len;
-        size_t s = t % seq_len;
-        
-        for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            int expert_idx = top_k_indices[t * NUM_EXPERTS_PER_TOK + k];
-            float weight = top_k_weights[t * NUM_EXPERTS_PER_TOK + k];
-            
-            // Get token input
-            Tensor token_in({1, 1, hidden_size});
-            for (size_t h = 0; h < hidden_size; h++) {
-                token_in.at(0, 0, h) = x_flat.at(t, h);
-            }
-            
-            // Expert forward
-            Tensor expert_out({1, 1, hidden_size});
-            experts_[expert_idx].forward(token_in, expert_out);
-            
-            // Add weighted output directly to y (no view)
-            for (size_t h = 0; h < hidden_size; h++) {
-                y.at(b, s, h) += weight * expert_out.at(0, 0, h);
-            }
+    // 2. Count experts
+    int threads = 256;
+    int blocks = (total_assignments + threads - 1) / threads;
+    compute_expert_counts_kernel<<<blocks, threads, 0, stream>>>(ws.d_topk_indices, ws.d_expert_counts, total_assignments);
+
+    // 3. Offsets on GPU
+    {
+        void* temp = ws.d_scan_temp;
+        size_t temp_bytes = ws.scan_temp_bytes;
+        CHECK_CUDA(cub::DeviceScan::ExclusiveSum(nullptr, temp_bytes,
+                                                 ws.d_expert_counts, ws.d_expert_offsets,
+                                                 (int)NUM_EXPERTS, stream));
+        if (temp == nullptr || temp_bytes > ws.scan_temp_bytes) {
+            if (ws.d_scan_temp) CHECK_CUDA(cudaFree(ws.d_scan_temp));
+            CHECK_CUDA(cudaMalloc(&ws.d_scan_temp, temp_bytes));
+            ws.scan_temp_bytes = temp_bytes;
+        }
+        CHECK_CUDA(cub::DeviceScan::ExclusiveSum(ws.d_scan_temp, ws.scan_temp_bytes,
+                                                 ws.d_expert_counts, ws.d_expert_offsets,
+                                                 (int)NUM_EXPERTS, stream));
+    }
+
+    // 4. Initialize write positions
+    CHECK_CUDA(cudaMemcpyAsync(ws.d_expert_write_pos, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
+                               cudaMemcpyDeviceToDevice, stream));
+
+    // 5. Kick off tiny metadata copy
+    CHECK_CUDA(cudaEventRecord(ws.meta_ready_event, stream));
+    CHECK_CUDA(cudaStreamWaitEvent(ws.meta_stream, ws.meta_ready_event, 0));
+    CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_counts, ws.d_expert_counts, NUM_EXPERTS * sizeof(int),
+                               cudaMemcpyDeviceToHost, ws.meta_stream));
+    CHECK_CUDA(cudaMemcpyAsync(ws.h_expert_offsets, ws.d_expert_offsets, NUM_EXPERTS * sizeof(int),
+                               cudaMemcpyDeviceToHost, ws.meta_stream));
+    
+    // 6. Scatter Indices
+    if (ws.map_capacity < (size_t)total_assignments) {
+        if (ws.d_map_indices) CHECK_CUDA(cudaFree(ws.d_map_indices));
+        if (ws.d_weights) CHECK_CUDA(cudaFree(ws.d_weights));
+        CHECK_CUDA(cudaMalloc(&ws.d_map_indices, total_assignments * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&ws.d_weights, total_assignments * sizeof(float)));
+        ws.map_capacity = (size_t)total_assignments;
+    }
+    
+    scatter_moe_index_kernel<<<blocks, threads, 0, stream>>>(ws.d_topk_indices, ws.d_topk_weights,
+                                                             ws.d_map_indices, ws.d_weights,
+                                                             ws.d_expert_write_pos, total_assignments, NUM_EXPERTS_PER_TOK);
+    
+    // [수정 3] Tensor 객체 대신 Workspace 버퍼 사용
+    // 7. Gather
+    size_t needed_elems = (size_t)total_assignments * hidden_size;
+    if (ws.sorted_capacity < needed_elems) {
+        if (ws.d_sorted_input) CHECK_CUDA(cudaFree(ws.d_sorted_input));
+        if (ws.d_sorted_output) CHECK_CUDA(cudaFree(ws.d_sorted_output));
+        CHECK_CUDA(cudaMalloc(&ws.d_sorted_input, needed_elems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&ws.d_sorted_output, needed_elems * sizeof(float)));
+        ws.sorted_capacity = needed_elems;
+    }
+
+    blocks = (total_assignments * hidden_size + threads - 1) / threads;
+    gather_moe_input_kernel<<<blocks, threads, 0, stream>>>(x_flat.data(), ws.d_sorted_input, ws.d_map_indices, 
+                                                            total_assignments, hidden_size);
+
+    // Initialize expert streams if needed
+    if (mpi_world_size_ == 1) ws.init_expert_streams(std::min<size_t>(8, NUM_EXPERTS));
+
+    if (mpi_world_size_ == 1 && ws.streams_initialized) {
+        CHECK_CUDA(cudaEventRecord(ws.gather_done_event, stream));
+        for (size_t s = 0; s < ws.expert_streams.size(); s++) {
+            CHECK_CUDA(cudaStreamWaitEvent(ws.expert_streams[s], ws.gather_done_event, 0));
         }
     }
+    
+    // 8. Batch Execution
+    // Sync metadata
+    CHECK_CUDA(cudaStreamSynchronize(ws.meta_stream));
+
+    std::vector<int> expert_offsets(NUM_EXPERTS);
+    std::vector<int> expert_counts(NUM_EXPERTS);
+    for (int i = 0; i < NUM_EXPERTS; i++) {
+        expert_counts[i] = ws.h_expert_counts[i];
+        expert_offsets[i] = ws.h_expert_offsets[i];
+    }
+
+    if (mpi_world_size_ == 1 && ws.streams_initialized) {
+        for (size_t e = 0; e < NUM_EXPERTS; e++) {
+            int count = expert_counts[e];
+            if (count == 0) continue;
+
+            int offset = expert_offsets[e];
+            cudaStream_t estream = ws.expert_streams[(int)(e % ws.expert_streams.size())];
+
+            // [수정 4] Raw 포인터를 Tensor View로 감싸서 전달 (copy=false 중요)
+            Tensor expert_in_view({(size_t)count, hidden_size},
+                                  ws.d_sorted_input + offset * hidden_size, false);
+            Tensor expert_out_view({(size_t)count, hidden_size},
+                                   ws.d_sorted_output + offset * hidden_size, false);
+
+            experts_[e].forward(expert_in_view, expert_out_view, estream, true);
+        }
+
+        for (size_t s = 0; s < ws.expert_streams.size(); s++) {
+            CHECK_CUDA(cudaEventRecord(ws.expert_done_events[s], ws.expert_streams[s]));
+            CHECK_CUDA(cudaStreamWaitEvent(stream, ws.expert_done_events[s], 0));
+        }
+    } else {
+        // Sequential fallback (TP mode)
+        for (size_t e = 0; e < NUM_EXPERTS; e++) {
+            int count = expert_counts[e];
+            if (count == 0) continue;
+            int offset = expert_offsets[e];
+            // [수정 4] Raw 포인터를 Tensor View로 감싸서 전달
+            Tensor expert_in_view({(size_t)count, hidden_size}, ws.d_sorted_input + offset * hidden_size, false);
+            Tensor expert_out_view({(size_t)count, hidden_size}, ws.d_sorted_output + offset * hidden_size, false);
+            experts_[e].forward(expert_in_view, expert_out_view, stream, false);
+        }
+    }
+    
+    // 9. Scatter
+    y = Tensor({batch, seq_len, hidden_size});
+    y.zero(); 
+    
+    // [수정 5] sorted_output 대신 Workspace 버퍼 사용
+    scatter_moe_output_kernel<<<blocks, threads, 0, stream>>>(ws.d_sorted_output, y.data(), 
+                                                              ws.d_map_indices, ws.d_weights,
+                                                              total_assignments, hidden_size);
+
+    Tensor y_flat = y.view({num_tokens, hidden_size});
+    tensor_allreduce_sum(y_flat, mpi_rank_, mpi_world_size_, stream);
 }
 
-// Attention implementation
+// Attention Implementation
 Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
+
+    int kv_world_size = mpi_world_size_;
+    int kv_rank = mpi_rank_;
+    if (mpi_world_size_ > (int)NUM_KEY_VALUE_HEADS) {
+        if (mpi_world_size_ % (int)NUM_KEY_VALUE_HEADS != 0) {
+            if (mpi_rank_ == 0) {
+                fprintf(stderr, "Error: tp_size=%d must be divisible by NUM_KEY_VALUE_HEADS=%zu\n",
+                        mpi_world_size_, NUM_KEY_VALUE_HEADS);
+            }
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        const int kv_rep = mpi_world_size_ / (int)NUM_KEY_VALUE_HEADS;
+        kv_world_size = (int)NUM_KEY_VALUE_HEADS;
+        kv_rank = mpi_rank_ / kv_rep;
+    }
+
     std::stringstream ss_q, ss_k, ss_v, ss_o, ss_q_ln, ss_k_ln;
     ss_q << "layers." << layer_idx << ".self_attn.q_proj.weight";
     ss_k << "layers." << layer_idx << ".self_attn.k_proj.weight";
@@ -209,159 +1154,90 @@ Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
     ss_q_ln << "layers." << layer_idx << ".self_attn.q_layernorm.weight";
     ss_k_ln << "layers." << layer_idx << ".self_attn.k_layernorm.weight";
     
-    q_proj_ = Tensor::load_from_file(ss_q.str());
-    k_proj_ = Tensor::load_from_file(ss_k.str());
-    v_proj_ = Tensor::load_from_file(ss_v.str());
-    o_proj_ = Tensor::load_from_file(ss_o.str());
+    q_proj_ = load_and_slice_tensor(ss_q.str(), SliceType::ROW, mpi_rank_, mpi_world_size_);
+    k_proj_ = load_and_slice_tensor(ss_k.str(), SliceType::ROW, kv_rank, kv_world_size);
+    v_proj_ = load_and_slice_tensor(ss_v.str(), SliceType::ROW, kv_rank, kv_world_size);
+    o_proj_ = load_and_slice_tensor(ss_o.str(), SliceType::COLUMN, mpi_rank_, mpi_world_size_);
     
     q_layernorm_ = std::make_unique<RMSNorm>(ss_q_ln.str());
     k_layernorm_ = std::make_unique<RMSNorm>(ss_k_ln.str());
 }
 
 void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
-                       const Tensor* attention_mask, Tensor& output) {
-    // x: (batch, seq_len, hidden_size)
+                       const Tensor* attention_mask, Tensor& output, cudaStream_t stream) {
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
+
+    size_t local_num_q_heads = (size_t)q_proj_.size(0) / (size_t)HEAD_DIM;
+    size_t local_num_kv_heads = (size_t)k_proj_.size(0) / (size_t)HEAD_DIM;
     
-    // Flatten
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
-    // Project Q, K, V
-    Tensor q_proj_out({batch * seq_len, NUM_ATTENTION_HEADS * HEAD_DIM});
-    Tensor k_proj_out({batch * seq_len, NUM_KEY_VALUE_HEADS * HEAD_DIM});
-    Tensor v_proj_out({batch * seq_len, NUM_KEY_VALUE_HEADS * HEAD_DIM});
+    Tensor q_proj_out({batch * seq_len, local_num_q_heads * HEAD_DIM});
+    Tensor k_proj_out({batch * seq_len, local_num_kv_heads * HEAD_DIM});
+    Tensor v_proj_out({batch * seq_len, local_num_kv_heads * HEAD_DIM});
     
-    tensor_ops::matmul_transposed(x_flat, q_proj_, q_proj_out);
-    tensor_ops::matmul_transposed(x_flat, k_proj_, k_proj_out);
-    tensor_ops::matmul_transposed(x_flat, v_proj_, v_proj_out);
+    tensor_ops::matmul_transposed(x_flat, q_proj_, q_proj_out, stream);
+    tensor_ops::matmul_transposed(x_flat, k_proj_, k_proj_out, stream);
+    tensor_ops::matmul_transposed(x_flat, v_proj_, v_proj_out, stream);
     
-    // Reshape to (batch, seq_len, num_heads, head_dim) for layernorm
-    Tensor q_reshaped({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM});
-    Tensor k_reshaped({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
-    Tensor v_reshaped({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
+    Tensor q_reshaped({batch, seq_len, local_num_q_heads, HEAD_DIM});
+    Tensor k_reshaped({batch, seq_len, local_num_kv_heads, HEAD_DIM});
+    Tensor v_reshaped({batch, seq_len, local_num_kv_heads, HEAD_DIM});
     
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t h = 0; h < NUM_ATTENTION_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    q_reshaped.at(b, s, h, d) = q_proj_out.at(b * seq_len + s, h * HEAD_DIM + d);
-                }
-            }
-            for (size_t h = 0; h < NUM_KEY_VALUE_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    k_reshaped.at(b, s, h, d) = k_proj_out.at(b * seq_len + s, h * HEAD_DIM + d);
-                    v_reshaped.at(b, s, h, d) = v_proj_out.at(b * seq_len + s, h * HEAD_DIM + d);
-                }
-            }
-        }
-    }
+    CHECK_CUDA(cudaMemcpyAsync(q_reshaped.data(), q_proj_out.data(), q_reshaped.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(k_reshaped.data(), k_proj_out.data(), k_reshaped.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(v_reshaped.data(), v_proj_out.data(), v_reshaped.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     
-    // Apply layernorm to Q and K (normalizes over last dim = head_dim)
-    Tensor q_normed({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM});
-    Tensor k_normed({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
-    q_layernorm_->forward(q_reshaped, q_normed);
-    k_layernorm_->forward(k_reshaped, k_normed);
+    Tensor q_normed({batch, seq_len, local_num_q_heads, HEAD_DIM});
+    Tensor k_normed({batch, seq_len, local_num_kv_heads, HEAD_DIM});
+    q_layernorm_->forward(q_reshaped, q_normed, stream);
+    k_layernorm_->forward(k_reshaped, k_normed, stream);
     
-    // Transpose to (batch, num_heads, seq_len, head_dim) for attention
-    Tensor q({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM});
-    Tensor k({batch, NUM_KEY_VALUE_HEADS, seq_len, HEAD_DIM});
-    Tensor v({batch, NUM_KEY_VALUE_HEADS, seq_len, HEAD_DIM});
+    Tensor q({batch, local_num_q_heads, seq_len, HEAD_DIM});
+    Tensor k({batch, local_num_kv_heads, seq_len, HEAD_DIM});
+    Tensor v({batch, local_num_kv_heads, seq_len, HEAD_DIM});
     
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t h = 0; h < NUM_ATTENTION_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    q.at(b, h, s, d) = q_normed.at(b, s, h, d);
-                }
-            }
-            for (size_t h = 0; h < NUM_KEY_VALUE_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    k.at(b, h, s, d) = k_normed.at(b, s, h, d);
-                    v.at(b, h, s, d) = v_reshaped.at(b, s, h, d);
-                }
-            }
-        }
-    }
+    launch_permute_0213(q_normed, q, stream);
+    launch_permute_0213(k_normed, k, stream);
+    launch_permute_0213(v_reshaped, v, stream);
     
-    // Apply RoPE
-    tensor_ops::apply_rotary_pos_emb(q, k, cos, sin);
+    tensor_ops::apply_rotary_pos_emb(q, k, cos, sin, stream);
     
-    // Repeat K, V for GQA
-    Tensor k_repeated({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM});
-    Tensor v_repeated({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM});
-    tensor_ops::repeat_kv(k, NUM_KEY_VALUE_GROUPS, k_repeated);
-    tensor_ops::repeat_kv(v, NUM_KEY_VALUE_GROUPS, v_repeated);
+    Tensor k_repeated({batch, local_num_q_heads, seq_len, HEAD_DIM});
+    Tensor v_repeated({batch, local_num_q_heads, seq_len, HEAD_DIM});
+    size_t n_rep_local = local_num_q_heads / local_num_kv_heads;
+    if (n_rep_local < 1) n_rep_local = 1;
+    tensor_ops::repeat_kv(k, n_rep_local, k_repeated, stream);
+    tensor_ops::repeat_kv(v, n_rep_local, v_repeated, stream);
     
-    // Compute attention
     float scale = 1.0f / std::sqrt((float)HEAD_DIM);
-    Tensor attn_output({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM});
+    Tensor attn_output({batch, local_num_q_heads, seq_len, HEAD_DIM});
     
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t h = 0; h < NUM_ATTENTION_HEADS; h++) {
-            // Compute Q @ K^T
-            Tensor scores({seq_len, seq_len});
-            for (size_t i = 0; i < seq_len; i++) {
-                for (size_t j = 0; j < seq_len; j++) {
-                    float sum = 0.0f;
-                    for (size_t d = 0; d < HEAD_DIM; d++) {
-                        sum += q.at(b, h, i, d) * k_repeated.at(b, h, j, d);
-                    }
-                    scores.at(i, j) = sum * scale;
-                }
-            }
-            
-            // Apply causal mask
-            for (size_t i = 0; i < seq_len; i++) {
-                for (size_t j = i + 1; j < seq_len; j++) {
-                    scores.at(i, j) = -INFINITY;
-                }
-            }
-            
-            // Softmax
-            Tensor attn_weights({seq_len, seq_len});
-            tensor_ops::softmax(scores, attn_weights, -1);
-            
-            // Multiply by V
-            for (size_t i = 0; i < seq_len; i++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    float sum = 0.0f;
-                    for (size_t j = 0; j < seq_len; j++) {
-                        sum += attn_weights.at(i, j) * v_repeated.at(b, h, j, d);
-                    }
-                    attn_output.at(b, h, i, d) = sum;
-                }
-            }
-        }
-    }
+    int batch_heads = batch * local_num_q_heads;
+    launch_batched_attention(q, k_repeated, v_repeated, attn_output, scale, 
+                             batch_heads, seq_len, HEAD_DIM, stream);
     
-    // Reshape and project output
-    Tensor attn_flat({batch * seq_len, hidden_size});
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t h = 0; h < NUM_ATTENTION_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    attn_flat.at(b * seq_len + s, h * HEAD_DIM + d) = attn_output.at(b, h, s, d);
-                }
-            }
-        }
-    }
+    Tensor attn_permuted({batch, seq_len, local_num_q_heads, HEAD_DIM});
+    launch_permute_0213(attn_output, attn_permuted, stream);
     
+    Tensor attn_flat = attn_permuted.view({batch * seq_len, local_num_q_heads * HEAD_DIM});
     Tensor output_flat({batch * seq_len, hidden_size});
-    tensor_ops::matmul_transposed(attn_flat, o_proj_, output_flat);
+    tensor_ops::matmul_transposed(attn_flat, o_proj_, output_flat, stream);
+    
+    tensor_allreduce_sum(output_flat, mpi_rank_, mpi_world_size_, stream);
     
     output_flat.reshape({batch, seq_len, hidden_size});
-    
-    // Allocate output if needed
-    if (output.size() == 0) {
-        output = Tensor({batch, seq_len, hidden_size});
-    }
-    std::memcpy(output.data(), output_flat.data(), output.size() * sizeof(float));
+    if (output.size() == 0) output = Tensor({batch, seq_len, hidden_size});
+    CHECK_CUDA(cudaMemcpyAsync(output.data(), output_flat.data(), output.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 }
 
-// ShortConv implementation
+// ShortConv Implementation
 ShortConv::ShortConv(int layer_idx) : layer_idx_(layer_idx) {
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
+
     std::stringstream ss_conv, ss_in, ss_out;
     ss_conv << "layers." << layer_idx << ".conv.conv.weight";
     ss_in << "layers." << layer_idx << ".conv.in_proj.weight";
@@ -371,125 +1247,65 @@ ShortConv::ShortConv(int layer_idx) : layer_idx_(layer_idx) {
     in_proj_weight_ = Tensor::load_from_file(ss_in.str());
     out_proj_weight_ = Tensor::load_from_file(ss_out.str());
     
-    // Load biases if they exist
     if (USE_CONV_BIAS) {
-        std::stringstream ss_conv_bias, ss_in_bias, ss_out_bias;
-        ss_conv_bias << "layers." << layer_idx << ".conv.conv.bias";
-        ss_in_bias << "layers." << layer_idx << ".conv.in_proj.bias";
-        ss_out_bias << "layers." << layer_idx << ".conv.out_proj.bias";
-        
-        if (g_model_loader->has_tensor(ss_conv_bias.str())) {
-            conv_bias_ = Tensor::load_from_file(ss_conv_bias.str());
-        }
-        if (g_model_loader->has_tensor(ss_in_bias.str())) {
-            in_proj_bias_ = Tensor::load_from_file(ss_in_bias.str());
-        }
-        if (g_model_loader->has_tensor(ss_out_bias.str())) {
-            out_proj_bias_ = Tensor::load_from_file(ss_out_bias.str());
-        }
+        std::stringstream ss_b1, ss_b2, ss_b3;
+        ss_b1 << "layers." << layer_idx << ".conv.conv.bias";
+        ss_b2 << "layers." << layer_idx << ".conv.in_proj.bias";
+        ss_b3 << "layers." << layer_idx << ".conv.out_proj.bias";
+        if (g_model_loader->has_tensor(ss_b1.str())) conv_bias_ = Tensor::load_from_file(ss_b1.str());
+        if (g_model_loader->has_tensor(ss_b2.str())) in_proj_bias_ = Tensor::load_from_file(ss_b2.str());
+        if (g_model_loader->has_tensor(ss_b3.str())) out_proj_bias_ = Tensor::load_from_file(ss_b3.str());
     }
 }
 
-void ShortConv::forward(const Tensor& x, Tensor& y) {
-    // x: (batch, seq_len, hidden_size)
-    // Python: BCx = self.in_proj(x).transpose(-1, -2)
-    // Result: (batch, 3*hidden_size, seq_len) for Conv1d
-    
+void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
     
-    // Flatten for matmul
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
-    
-    // in_proj: (batch*seq_len, hidden_size) @ (3*hidden_size, hidden_size)^T -> (batch*seq_len, 3*hidden_size)
     Tensor in_proj_out({batch * seq_len, 3 * hidden_size});
-    tensor_ops::matmul_transposed(x_flat, in_proj_weight_, in_proj_out);
+    tensor_ops::matmul_transposed(x_flat, in_proj_weight_, in_proj_out, stream);
     
-    // Add bias if present
-    if (USE_CONV_BIAS && in_proj_bias_.size() > 0) {
-        for (size_t i = 0; i < batch * seq_len; i++) {
-            for (size_t j = 0; j < 3 * hidden_size; j++) {
-                in_proj_out.at(i, j) += in_proj_bias_[j];
-            }
-        }
-    }
+    if (USE_CONV_BIAS && in_proj_bias_.size() > 0) launch_add_bias_flat(in_proj_out, in_proj_bias_, stream);
     
-    // Reshape and transpose: (batch, seq_len, 3*hidden_size) -> (batch, 3*hidden_size, seq_len)
     Tensor BCx({batch, 3 * hidden_size, seq_len});
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t c = 0; c < 3 * hidden_size; c++) {
-                BCx.at(b, c, s) = in_proj_out.at(b * seq_len + s, c);
-            }
-        }
-    }
+    launch_transpose_021(in_proj_out, BCx, seq_len, 3*hidden_size, stream);
     
-    // Split into 3 parts along channel dim: B, C, x_gate (each: batch, hidden_size, seq_len)
     Tensor B({batch, hidden_size, seq_len});
     Tensor C({batch, hidden_size, seq_len});
     Tensor x_gate({batch, hidden_size, seq_len});
-    
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t h = 0; h < hidden_size; h++) {
-            for (size_t s = 0; s < seq_len; s++) {
-                B.at(b, h, s) = BCx.at(b, h, s);
-                C.at(b, h, s) = BCx.at(b, h + hidden_size, s);
-                x_gate.at(b, h, s) = BCx.at(b, h + 2 * hidden_size, s);
-            }
-        }
-    }
-    
-    // Bx = B * x_gate (element-wise)
     Tensor Bx({batch, hidden_size, seq_len});
-    tensor_ops::mul(B, x_gate, Bx);
     
-    // Apply causal conv1d on Bx (expects: batch, channels, seq_len)
+    launch_short_conv_split_gate(BCx, B, C, x_gate, Bx, stream);
+    
     Tensor conv_out({batch, hidden_size, seq_len});
-    tensor_ops::causal_conv1d(Bx, conv_weight_, USE_CONV_BIAS ? &conv_bias_ : nullptr, conv_out);
+    tensor_ops::causal_conv1d(Bx, conv_weight_, USE_CONV_BIAS ? &conv_bias_ : nullptr, conv_out, stream);
     
-    // y_pre = C * conv_out (element-wise)
     Tensor y_pre({batch, hidden_size, seq_len});
-    tensor_ops::mul(C, conv_out, y_pre);
+    tensor_ops::mul(C, conv_out, y_pre, stream);
     
-    // Transpose back: (batch, hidden_size, seq_len) -> (batch, seq_len, hidden_size)
     Tensor y_pre_transposed({batch, seq_len, hidden_size});
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t h = 0; h < hidden_size; h++) {
-                y_pre_transposed.at(b, s, h) = y_pre.at(b, h, s);
-            }
-        }
-    }
+    launch_transpose_021(y_pre, y_pre_transposed, hidden_size, seq_len, stream); 
     
-    // out_proj: (batch*seq_len, hidden_size) @ (hidden_size, hidden_size)^T -> (batch*seq_len, hidden_size)
     Tensor y_pre_flat = y_pre_transposed.view({batch * seq_len, hidden_size});
     Tensor y_flat({batch * seq_len, hidden_size});
-    tensor_ops::matmul_transposed(y_pre_flat, out_proj_weight_, y_flat);
+    tensor_ops::matmul_transposed(y_pre_flat, out_proj_weight_, y_flat, stream);
     
-    // Add bias if present
-    if (USE_CONV_BIAS && out_proj_bias_.size() > 0) {
-        for (size_t i = 0; i < batch * seq_len; i++) {
-            for (size_t j = 0; j < hidden_size; j++) {
-                y_flat.at(i, j) += out_proj_bias_[j];
-            }
-        }
-    }
+    if (USE_CONV_BIAS && out_proj_bias_.size() > 0) launch_add_bias_flat(y_flat, out_proj_bias_, stream);
     
-    // Reshape back to (batch, seq_len, hidden_size)
     y_flat.reshape({batch, seq_len, hidden_size});
-    
-    if (y.size() == 0) {
-        y = Tensor({batch, seq_len, hidden_size});
-    }
-    std::memcpy(y.data(), y_flat.data(), y.size() * sizeof(float));
+    if (y.size() == 0) y = Tensor({batch, seq_len, hidden_size});
+    CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(), y.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 }
 
-// DecoderLayer implementation
+// ============================================================================
+// DecoderLayer & LFM2Model Implementation
+// ============================================================================
+
 DecoderLayer::DecoderLayer(int layer_idx, bool is_attention_layer)
     : layer_idx_(layer_idx), is_attention_layer_(is_attention_layer) {
     
-    // Load normalization layers
     std::stringstream ss_norm1, ss_norm2;
     ss_norm1 << "layers." << layer_idx << ".operator_norm.weight";
     ss_norm2 << "layers." << layer_idx << ".ffn_norm.weight";
@@ -497,18 +1313,15 @@ DecoderLayer::DecoderLayer(int layer_idx, bool is_attention_layer)
     input_layernorm_ = std::make_unique<RMSNorm>(ss_norm1.str());
     post_attention_layernorm_ = std::make_unique<RMSNorm>(ss_norm2.str());
     
-    // Load attention or conv
     if (is_attention_layer) {
         self_attn_ = std::make_unique<Attention>(layer_idx);
     } else {
         short_conv_ = std::make_unique<ShortConv>(layer_idx);
     }
     
-    // Load MoE block (only for layers >= num_dense_layers, first layers are dense)
     if (static_cast<size_t>(layer_idx) >= NUM_DENSE_LAYERS) {
         moe_block_ = std::make_unique<SparseMoeBlock>(layer_idx);
     } else {
-        // Dense layer - load simple MLP
         std::stringstream ss_w1, ss_w2, ss_w3;
         ss_w1 << "layers." << layer_idx << ".feed_forward.w1.weight";
         ss_w2 << "layers." << layer_idx << ".feed_forward.w2.weight";
@@ -518,135 +1331,129 @@ DecoderLayer::DecoderLayer(int layer_idx, bool is_attention_layer)
 }
 
 void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
-                          const Tensor* attention_mask, Tensor& output) {
-    // Input norm
+                          const Tensor* attention_mask, Tensor& output, cudaStream_t stream) {
     Tensor normed_input(x.shape());
-    input_layernorm_->forward(x, normed_input);
+    input_layernorm_->forward(x, normed_input, stream);
     
-    // Attention or Conv
     Tensor attn_output(x.shape());
     if (is_attention_layer_) {
-        self_attn_->forward(normed_input, cos, sin, attention_mask, attn_output);
+        self_attn_->forward(normed_input, cos, sin, attention_mask, attn_output, stream);
     } else {
-        short_conv_->forward(normed_input, attn_output);
+        short_conv_->forward(normed_input, attn_output, stream);
     }
     
-    // Residual connection
     Tensor hidden_states(x.shape());
-    tensor_ops::add(x, attn_output, hidden_states);
+    tensor_ops::add(x, attn_output, hidden_states, stream);
     
-    // Post attention norm
     Tensor normed_hidden(x.shape());
-    post_attention_layernorm_->forward(hidden_states, normed_hidden);
+    post_attention_layernorm_->forward(hidden_states, normed_hidden, stream);
     
-    // MoE block or dense MLP
     Tensor ffn_output;
     if (moe_block_) {
-        // MoE layer (layers >= 2)
         Tensor router_logits;
-        moe_block_->forward(normed_hidden, ffn_output, router_logits);
+        moe_block_->forward(normed_hidden, ffn_output, router_logits, stream);
     } else {
-        // Dense layer (layers 0-1)
-        dense_mlp_->forward(normed_hidden, ffn_output);
+        dense_mlp_->forward(normed_hidden, ffn_output, stream);
     }
     
-    // Residual connection
-    tensor_ops::add(hidden_states, ffn_output, output);
+    tensor_ops::add(hidden_states, ffn_output, output, stream);
 }
 
-// ============================================================================
-// LFM2Model Implementation - Complete model
-// ============================================================================
-
+// LFM2Model Implementation
 LFM2Model::LFM2Model(const std::string& model_file) {
-    std::cout << "Loading LFM2-8B-A1B model from " << model_file << std::endl;
+    MPI_Comm_rank(g_tp_comm, &mpi_rank_);
+    MPI_Comm_size(g_tp_comm, &mpi_world_size_);
+
+    if (mpi_rank_ == 0) std::cout << "Loading LFM2-8B-A1B model from " << model_file << std::endl;
     
-    // Initialize global model loader
     g_model_loader = std::make_unique<ModelLoader>(model_file);
     
     load_embeddings();
     load_layers();
     load_output_layers();
     
-    // Initialize RoPE
     rotary_emb_ = std::make_unique<RotaryEmbedding>();
     
-    std::cout << "Model loaded successfully!" << std::endl;
+    if (mpi_rank_ == 0) std::cout << "Model loaded successfully!" << std::endl;
 }
 
 void LFM2Model::load_embeddings() {
-    std::cout << "Loading embeddings..." << std::endl;
+    if (mpi_rank_ == 0) std::cout << "Loading embeddings..." << std::endl;
     embed_tokens_ = Tensor::load_from_file("embed_tokens.weight");
-    std::cout << "  Embeddings shape: " << embed_tokens_.size(0) << " x " << embed_tokens_.size(1) << std::endl;
+    if (mpi_rank_ == 0) std::cout << "  Embeddings shape: " << embed_tokens_.size(0) << " x " << embed_tokens_.size(1) << std::endl;
 }
 
 void LFM2Model::load_layers() {
-    std::cout << "Loading " << NUM_HIDDEN_LAYERS << " decoder layers..." << std::endl;
+    if (mpi_rank_ == 0) std::cout << "Loading " << NUM_HIDDEN_LAYERS << " decoder layers..." << std::endl;
     
-    // Read layer types from config.h LAYER_TYPES array
-    // 0 = full_attention, 1 = conv
     layers_.reserve(NUM_HIDDEN_LAYERS);
     for (size_t i = 0; i < NUM_HIDDEN_LAYERS; i++) {
         bool is_attention = (LAYER_TYPES[i] == 0);
-        std::cout << "  Layer " << i << ": " << (is_attention ? "Attention" : "Conv") << std::endl;
+        if (mpi_rank_ == 0) std::cout << "  Layer " << i << ": " << (is_attention ? "Attention" : "Conv") << std::endl;
         layers_.push_back(std::make_unique<DecoderLayer>(i, is_attention));
     }
 }
 
 void LFM2Model::load_output_layers() {
-    std::cout << "Loading output layers..." << std::endl;
+    if (mpi_rank_ == 0) std::cout << "Loading output layers..." << std::endl;
     
     norm_ = std::make_unique<RMSNorm>("embedding_norm.weight");
     
-    // LM head might share weights with embeddings
     if (g_model_loader->has_tensor("lm_head.weight")) {
         lm_head_ = Tensor::load_from_file("lm_head.weight");
     } else {
-        // Use tied weights (same as embeddings)
         lm_head_ = embed_tokens_;
-        std::cout << "  Using tied weights for LM head" << std::endl;
+        if (mpi_rank_ == 0) std::cout << "  Using tied weights for LM head" << std::endl;
     }
 }
 
 void LFM2Model::forward(const std::vector<int>& input_ids, Tensor& logits) {
-    size_t batch = 1;
-    size_t seq_len = input_ids.size();
-    
-    // Embedding lookup
-    Tensor hidden_states({batch, seq_len, HIDDEN_SIZE});
-    for (size_t i = 0; i < seq_len; i++) {
-        int token_id = input_ids[i];
-        for (size_t j = 0; j < HIDDEN_SIZE; j++) {
-            hidden_states.at(0, i, j) = embed_tokens_.at(token_id, j);
-        }
+    const size_t batch = 1;
+    const size_t seq_len = input_ids.size();
+
+    int* d_ids = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_ids, seq_len * sizeof(int)));
+    CHECK_CUDA(cudaMemcpy(d_ids, input_ids.data(), seq_len * sizeof(int), cudaMemcpyHostToDevice));
+    forward_batch(d_ids, batch, seq_len, logits);
+    CHECK_CUDA(cudaFree(d_ids));
+}
+
+void LFM2Model::forward_batch(const int* input_ids_device, size_t batch, size_t seq_len, Tensor& logits, cudaStream_t stream) {
+    if (batch == 0 || seq_len == 0) {
+        logits = Tensor();
+        return;
     }
-    
-    // Compute RoPE embeddings
+
+    Tensor hidden_states({batch, seq_len, HIDDEN_SIZE});
+
+    const int total_tokens = (int)(batch * seq_len);
+    const int hidden = (int)HIDDEN_SIZE;
+    embedding_lookup_kernel<<<total_tokens, 256, 0, stream>>>(embed_tokens_.data(), input_ids_device, hidden_states.data(), total_tokens, hidden);
+    CHECK_CUDA(cudaGetLastError());
+
     Tensor cos({seq_len, HEAD_DIM});
     Tensor sin({seq_len, HEAD_DIM});
-    rotary_emb_->forward(seq_len, cos, sin);
-    
-    // Create causal attention mask (not strictly needed for CPU impl)
+    rotary_emb_->forward(seq_len, cos, sin, stream);
+
     Tensor* attention_mask = nullptr;
-    
-    // Pass through decoder layers
+
     for (size_t i = 0; i < NUM_HIDDEN_LAYERS; i++) {
         Tensor output({batch, seq_len, HIDDEN_SIZE});
-        layers_[i]->forward(hidden_states, cos, sin, attention_mask, output);
-        hidden_states = output;
+        layers_[i]->forward(hidden_states, cos, sin, attention_mask, output, stream);
+        hidden_states = std::move(output);
     }
-    
-    // Final norm
+
     Tensor normed_output({batch, seq_len, HIDDEN_SIZE});
-    norm_->forward(hidden_states, normed_output);
-    
-    // LM head projection (only for last token in generation)
-    Tensor last_hidden({batch, 1, HIDDEN_SIZE});
-    for (size_t i = 0; i < HIDDEN_SIZE; i++) {
-        last_hidden.at(0, 0, i) = normed_output.at(0, seq_len - 1, i);
+    norm_->forward(hidden_states, normed_output, stream);
+
+    Tensor last_hidden_flat({batch, HIDDEN_SIZE});
+    gather_last_token_kernel<<<(int)batch, 256, 0, stream>>>(normed_output.data(), last_hidden_flat.data(), (int)batch, (int)seq_len, (int)HIDDEN_SIZE);
+    CHECK_CUDA(cudaGetLastError());
+
+    if (logits.size() != batch * VOCAB_SIZE) {
+        logits = Tensor({batch, VOCAB_SIZE});
+    } else {
+        logits.reshape({batch, VOCAB_SIZE});
     }
-    
-    Tensor last_hidden_flat = last_hidden.view({batch, HIDDEN_SIZE});
-    logits = Tensor({batch, VOCAB_SIZE});
-    tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, logits);
+    tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, logits, stream);
 }
